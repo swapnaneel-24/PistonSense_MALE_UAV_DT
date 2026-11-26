@@ -23,3 +23,9 @@ vcan_logs/
 # OS Generated Files
 .DS_Store
 Thumbs.db
+
+# Virtual environments & pytest cache
+.venv/
+.pytest_cache/
+*.egg-info/
+.venv_wsl/
