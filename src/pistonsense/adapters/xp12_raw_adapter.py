@@ -1,0 +1,169 @@
+"""Adapter mapping X-Plane 12 raw session recordings to CanonicalMeasurement contracts."""
+
+from __future__ import annotations
+
+import csv
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+from pistonsense.contracts import (
+    CanonicalMeasurement,
+    ProvenanceCategory,
+    QualityStatus,
+    ShaftReference,
+    TimestampBundle,
+)
+
+DEFAULT_SOURCE_ID = "xplane12_web_api_raw"
+
+INHG_TO_KPA = 3.3863886666667
+PSI_TO_KPA = 6.894757293168361
+KTS_TO_MPS = 0.5144444444444445
+
+# Maps raw CSV channel alias -> (canonical_signal_id, canonical_unit, raw_to_canonical_fn | None)
+CHANNEL_SPECS: dict[str, tuple[str, str, Any]] = {
+    "rpm_cockpit": ("engine_rpm", "rpm", None),
+    "eng_rad_sec": ("angular_velocity_rad_s", "rad/s", None),
+    "map_inhg": ("manifold_pressure_kpa", "kPa", lambda v: v * INHG_TO_KPA),
+    "cht_cockpit": ("cht_deg_c", "deg_C", None),
+    "egt_cockpit": ("egt_deg_c", "deg_C", None),
+    "oil_temp_cockpit": ("oil_temperature_deg_c", "deg_C", None),
+    "oil_press_psi": ("oil_pressure_kpa", "kPa", lambda v: v * PSI_TO_KPA),
+    "fuel_flow_kg_sec": ("fuel_flow_kg_s", "kg/s", None),
+    "oat_degc": ("oat_deg_c", "deg_C", None),
+    "tas_mps": ("airspeed_m_s", "m/s", None),
+    "ias_kts_pilot": ("airspeed_m_s", "m/s", lambda v: v * KTS_TO_MPS),
+    "baro_pa": ("atmospheric_pressure_kpa", "kPa", lambda v: v / 1000.0),
+}
+
+
+def _parse_optional_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    text = str(raw).strip()
+    if text == "":
+        return None
+    try:
+        val = float(text)
+    except ValueError:
+        return None
+    return val if math.isfinite(val) else None
+
+
+def map_telemetry_row_to_measurements(
+    row: dict[str, Any],
+    *,
+    session_id: str,
+    source_id: str = DEFAULT_SOURCE_ID,
+    prev_sim_time_s: float | None = None,
+) -> tuple[list[CanonicalMeasurement], float | None]:
+    """Convert one raw_telemetry.csv row into CanonicalMeasurement records.
+
+    Never silently zero-fills missing, null, timed-out, or non-finite values.
+    """
+    sim_raw_val = _parse_optional_float(row.get("sim_time_raw"))
+    sim_total_val = _parse_optional_float(row.get("sim_time_total_sec__val"))
+    source_time_s = sim_raw_val if sim_raw_val is not None else sim_total_val
+
+    recv_utc = str(row.get("recv_utc_iso") or "").strip() or None
+    mono_elapsed = _parse_optional_float(row.get("mono_elapsed_s"))
+
+    sim_clock_stalled = False
+    if source_time_s is not None and prev_sim_time_s is not None and source_time_s == prev_sim_time_s:
+        sim_clock_stalled = True
+
+    ts = TimestampBundle(
+        source_time_s=source_time_s,
+        recv_utc_iso=recv_utc,
+        mono_elapsed_s=mono_elapsed,
+    )
+
+    measurements: list[CanonicalMeasurement] = []
+    sample_idx_raw = str(row.get("sample_idx") or "").strip()
+
+    for alias, (signal_id, unit, converter) in CHANNEL_SPECS.items():
+        val_col = f"{alias}__val"
+        st_col = f"{alias}__status"
+        if val_col not in row and st_col not in row:
+            continue
+
+        raw_status = str(row.get(st_col) or "").strip()
+        parsed_num = _parse_optional_float(row.get(val_col))
+
+        if raw_status == "OK" and parsed_num is not None:
+            canon_val = float(converter(parsed_num)) if converter is not None else float(parsed_num)
+            if not math.isfinite(canon_val):
+                quality = QualityStatus.INVALID
+                final_val = None
+            else:
+                quality = QualityStatus.VALID
+                final_val = canon_val
+        elif raw_status in {"NULL_VALUE", "UNREGISTERED"}:
+            quality = QualityStatus.MISSING
+            final_val = None
+        else:
+            quality = QualityStatus.INVALID
+            final_val = None
+
+        extra: dict[str, Any] = {
+            "raw_alias": alias,
+            "raw_status": raw_status or "UNKNOWN",
+        }
+        if sample_idx_raw:
+            extra["sample_idx"] = sample_idx_raw
+        if row.get(f"{alias}__dims"):
+            extra["raw_dims"] = str(row[f"{alias}__dims"])
+        if sim_clock_stalled:
+            extra["sim_clock_unchanged_from_prev_row"] = True
+
+        shaft_ref = (
+            ShaftReference.UNSPECIFIED
+            if signal_id in {"engine_rpm", "angular_velocity_rad_s"}
+            else ShaftReference.UNSPECIFIED
+        )
+
+        measurements.append(
+            CanonicalMeasurement(
+                signal_id=signal_id,
+                value=final_val,
+                unit=unit,
+                provenance=ProvenanceCategory.NATIVE,
+                quality=quality,
+                timestamps=ts,
+                source_id=source_id,
+                session_id=session_id,
+                shaft_reference=shaft_ref,
+                extra=extra,
+            )
+        )
+
+    next_sim_time = source_time_s if source_time_s is not None else prev_sim_time_s
+    return measurements, next_sim_time
+
+
+def load_and_map_session(session_dir: Path) -> list[CanonicalMeasurement]:
+    """Load manifest.json and raw_telemetry.csv from a session folder and map all rows."""
+    manifest_path = session_dir / "manifest.json"
+    csv_path = session_dir / "raw_telemetry.csv"
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    session_id = str(manifest.get("session_id") or session_dir.name)
+    source_id = str(manifest.get("provenance_category") or DEFAULT_SOURCE_ID)
+
+    all_measurements: list[CanonicalMeasurement] = []
+    prev_sim_time: float | None = None
+
+    with csv_path.open("r", newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh)
+        for row in reader:
+            row_meas, prev_sim_time = map_telemetry_row_to_measurements(
+                row,
+                session_id=session_id,
+                source_id=source_id,
+                prev_sim_time_s=prev_sim_time,
+            )
+            all_measurements.extend(row_meas)
+
+    return all_measurements
