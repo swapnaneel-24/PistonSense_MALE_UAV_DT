@@ -1,9 +1,13 @@
 """Unit tests for raw-to-canonical X-Plane 12 adapter."""
 
-from pathlib import Path
 import json
+from pathlib import Path
 
-from pistonsense.adapters import load_and_map_session, map_telemetry_row_to_measurements
+from pistonsense.adapters import (
+    load_and_map_session,
+    map_telemetry_row_to_measurements,
+    summarize_measurements,
+)
 from pistonsense.contracts import ProvenanceCategory, QualityStatus
 
 
@@ -47,7 +51,7 @@ def test_row_mapping_converts_units_and_preserves_null_as_missing() -> None:
     assert by_sig["oil_pressure_kpa"].value is None
 
 
-def test_load_and_map_session_flags_stalled_sim_clock(tmp_path: Path) -> None:
+def test_load_and_map_session_flags_stalled_sim_clock_and_summarizes(tmp_path: Path) -> None:
     session_dir = tmp_path / "xp12_sample"
     session_dir.mkdir()
     (session_dir / "manifest.json").write_text(
@@ -57,7 +61,7 @@ def test_load_and_map_session_flags_stalled_sim_clock(tmp_path: Path) -> None:
     csv_text = (
         "sample_idx,recv_utc_iso,mono_elapsed_s,sim_time_raw,oat_degc__val,oat_degc__status,oat_degc__dims\n"
         "0,2026-11-28T15:06:27Z,0.0,121.72138,15.0,OK,scalar\n"
-        "1,2026-11-28T15:06:28Z,0.25,121.72138,15.0,OK,scalar\n"
+        "1,2026-11-28T15:06:28Z,0.25,121.72138,,NULL_VALUE,null\n"
     )
     (session_dir / "raw_telemetry.csv").write_text(csv_text, encoding="utf-8")
 
@@ -67,3 +71,12 @@ def test_load_and_map_session_flags_stalled_sim_clock(tmp_path: Path) -> None:
     assert "sim_clock_unchanged_from_prev_row" not in mapped[0].extra
     assert mapped[1].extra is not None
     assert mapped[1].extra.get("sim_clock_unchanged_from_prev_row") is True
+
+    summary = summarize_measurements(mapped)
+    oat_stats = summary["oat_deg_c [deg_C]"]
+    assert oat_stats["total"] == 2
+    assert oat_stats["valid"] == 1
+    assert oat_stats["missing"] == 1
+    assert oat_stats["min"] == 15.0
+    assert oat_stats["max"] == 15.0
+    assert oat_stats["stalled_sim_clock_count"] == 1

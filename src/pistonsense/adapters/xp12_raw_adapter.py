@@ -118,12 +118,6 @@ def map_telemetry_row_to_measurements(
         if sim_clock_stalled:
             extra["sim_clock_unchanged_from_prev_row"] = True
 
-        shaft_ref = (
-            ShaftReference.UNSPECIFIED
-            if signal_id in {"engine_rpm", "angular_velocity_rad_s"}
-            else ShaftReference.UNSPECIFIED
-        )
-
         measurements.append(
             CanonicalMeasurement(
                 signal_id=signal_id,
@@ -134,7 +128,7 @@ def map_telemetry_row_to_measurements(
                 timestamps=ts,
                 source_id=source_id,
                 session_id=session_id,
-                shaft_reference=shaft_ref,
+                shaft_reference=ShaftReference.UNSPECIFIED,
                 extra=extra,
             )
         )
@@ -167,3 +161,41 @@ def load_and_map_session(session_dir: Path) -> list[CanonicalMeasurement]:
             all_measurements.extend(row_meas)
 
     return all_measurements
+
+
+def summarize_measurements(measurements: list[CanonicalMeasurement]) -> dict[str, dict[str, Any]]:
+    """Summarize canonical measurements per (signal_id, unit) without zero-filling missing values."""
+    summary: dict[str, dict[str, Any]] = {}
+    for m in measurements:
+        key = f"{m.signal_id} [{m.unit}]"
+        entry = summary.setdefault(
+            key,
+            {
+                "signal_id": m.signal_id,
+                "unit": m.unit,
+                "total": 0,
+                "valid": 0,
+                "missing": 0,
+                "invalid": 0,
+                "stale": 0,
+                "stalled_sim_clock_count": 0,
+                "min": None,
+                "max": None,
+            },
+        )
+        entry["total"] += 1
+        if m.quality == QualityStatus.VALID and m.value is not None:
+            entry["valid"] += 1
+            entry["min"] = m.value if entry["min"] is None else min(entry["min"], m.value)
+            entry["max"] = m.value if entry["max"] is None else max(entry["max"], m.value)
+        elif m.quality == QualityStatus.MISSING:
+            entry["missing"] += 1
+        elif m.quality == QualityStatus.INVALID:
+            entry["invalid"] += 1
+        elif m.quality == QualityStatus.STALE:
+            entry["stale"] += 1
+
+        if m.extra and m.extra.get("sim_clock_unchanged_from_prev_row") is True:
+            entry["stalled_sim_clock_count"] += 1
+
+    return summary
