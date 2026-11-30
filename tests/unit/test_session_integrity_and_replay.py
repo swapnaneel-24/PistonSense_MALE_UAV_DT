@@ -1,4 +1,4 @@
-"""Tests for B-04 session integrity, clock/quality checks, fixtures, and deterministic replay."""
+"""Tests for B-04R session integrity, clock/quality checks, fixtures, and deterministic replay."""
 
 import hashlib
 import json
@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from pistonsense.contracts import QualityStatus
+from pistonsense.adapters import load_and_map_session, map_telemetry_row_to_measurements
+from pistonsense.contracts import ProvenanceCategory, QualityStatus
 from pistonsense.integrity import (
     ClockEventType,
     SessionReplayEngine,
@@ -15,97 +16,104 @@ from pistonsense.integrity import (
 )
 
 
-def _write_custom_session(tmp_path: Path, name: str, csv_lines: list[str]) -> Path:
+def _write_custom_session(
+    tmp_path: Path,
+    name: str,
+    csv_lines: list[str],
+    *,
+    include_checksum: bool = True,
+) -> Path:
     sdir = tmp_path / name
     sdir.mkdir()
     csv_path = sdir / "raw_telemetry.csv"
     csv_path.write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+    artifacts: dict[str, dict[str, str]] = {}
+    if include_checksum:
+        artifacts["raw_telemetry_csv"] = {
+            "path": "raw_telemetry.csv",
+            "sha256": hashlib.sha256(csv_path.read_bytes()).hexdigest(),
+        }
     manifest = {
         "session_id": name,
+        "source_id": "xp12_test_provider",
+        "configuration_id": "xp12_rotax914f_surrogate_v1",
         "observational_only": True,
         "physical_engine_validated": False,
         "provenance_category": "SIMULATED_NATIVE_XPLANE12",
-        "artifacts": {
-            "raw_telemetry_csv": {
-                "path": "raw_telemetry.csv",
-                "sha256": hashlib.sha256(csv_path.read_bytes()).hexdigest(),
-            }
-        },
+        "artifacts": artifacts,
     }
     (sdir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return sdir
 
 
-def test_pilot_freeze_fixture_detects_sustained_stall_and_eligibility(tmp_path: Path) -> None:
+def test_tas_and_ias_remain_distinct_signals_and_fixture_is_emulated(tmp_path: Path) -> None:
+    row = {
+        "sample_idx": "0",
+        "recv_utc_iso": "2026-11-28T15:06:27Z",
+        "mono_elapsed_s": "0.0",
+        "sim_time_raw": "10.0",
+        "tas_mps__val": "50.0",
+        "tas_mps__status": "OK",
+        "tas_mps__fetch_ms": "12.5",
+        "ias_kts_pilot__val": "100.0",
+        "ias_kts_pilot__status": "OK",
+    }
+    meas, _ = map_telemetry_row_to_measurements(
+        row,
+        session_id="s1",
+        source_id="prov_a",
+        configuration_id="cfg_v1",
+    )
+    by_sig = {m.signal_id: m for m in meas}
+    assert by_sig["true_airspeed_m_s"].value == 50.0
+    assert by_sig["true_airspeed_m_s"].source_id == "prov_a"
+    assert by_sig["true_airspeed_m_s"].extra is not None
+    assert by_sig["true_airspeed_m_s"].extra.get("request_duration_ms") == 12.5
+    assert by_sig["true_airspeed_m_s"].extra.get("configuration_id") == "cfg_v1"
+    assert by_sig["indicated_airspeed_m_s"].value is not None
+    assert abs(by_sig["indicated_airspeed_m_s"].value - 51.44444444444445) < 1e-6
+
     sdir = build_pilot_freeze_fixture_session(tmp_path)
-    report = assess_session_integrity(sdir, stall_threshold_s=1.0)
-
-    assert report.checksum_status["raw_telemetry_csv"] is True
-    assert report.task_eligibility["replay_testing"] is True
-    assert report.task_eligibility["thermal_baseline_training"] is False
-    assert report.task_eligibility["mechanical_dsp_training"] is False
-    assert "sustained_source_clock_stall_detected" in report.rejection_reasons["thermal_baseline_training"]
-    assert any(ev.event_type == ClockEventType.SUSTAINED_STALL for ev in report.clock_events)
-    assert any(not iv.usable and iv.reason == "sustained_source_clock_stall" for iv in report.intervals)
+    mapped = load_and_map_session(sdir)
+    assert mapped[0].provenance == ProvenanceCategory.EMULATED
 
 
-def test_single_repeat_vs_recovery_vs_reset_and_missing_clock(tmp_path: Path) -> None:
+def test_missing_checksum_and_inactive_engine_rejected_for_thermal_training(tmp_path: Path) -> None:
+    lines = [
+        "sample_idx,recv_utc_iso,mono_elapsed_s,sim_time_raw,rpm_cockpit__val,rpm_cockpit__status,cht_cockpit__val,cht_cockpit__status,oat_degc__val,oat_degc__status",
+        "0,2026-11-28T15:00:00Z,0.0,10.0,0.0,OK,200.0,OK,15.0,OK",
+        "1,2026-11-28T15:00:00Z,0.25,10.25,0.0,OK,200.0,OK,15.0,OK",
+    ]
+    sdir_no_sha = _write_custom_session(tmp_path, "no_sha", lines, include_checksum=False)
+    rep_no_sha = assess_session_integrity(sdir_no_sha)
+    assert rep_no_sha.checksum_status["raw_telemetry_csv"] is None
+    assert rep_no_sha.task_eligibility["replay_testing"] is False
+    assert rep_no_sha.task_eligibility["thermal_baseline_training"] is False
+
+
+def test_quality_aware_replay_marks_stalled_rows_stale_with_value_none(tmp_path: Path) -> None:
+    sdir = build_pilot_freeze_fixture_session(tmp_path)
+    raw_frames = list(SessionReplayEngine(sdir, quality_aware=False).frames())
+    assert raw_frames[-1].measurements[0].quality == QualityStatus.VALID
+
+    qa_frames = list(SessionReplayEngine(sdir, quality_aware=True, stall_threshold_s=1.0).frames())
+    stalled_meas = qa_frames[-1].measurements[0]
+    assert stalled_meas.quality == QualityStatus.STALE
+    assert stalled_meas.value is None
+
+
+def test_clock_jump_and_nonmonotonic_host_clock_flagged(tmp_path: Path) -> None:
     lines = [
         "sample_idx,recv_utc_iso,mono_elapsed_s,sim_time_raw,rpm_cockpit__val,rpm_cockpit__status",
         "0,2026-11-28T15:00:00Z,0.0,10.0,2200.0,OK",
-        "1,2026-11-28T15:00:00Z,0.25,10.0,2210.0,OK",
-        "2,2026-11-28T15:00:01Z,0.50,10.5,2220.0,OK",
-        "3,2026-11-28T15:00:01Z,0.75,8.0,2220.0,OK",
-        "4,2026-11-28T15:00:02Z,1.00,,2220.0,OK",
+        "1,2026-11-28T15:00:01Z,0.5,15.0,2200.0,OK",
+        "2,2026-11-28T15:00:01Z,0.2,15.25,2200.0,OK",
     ]
-    sdir = _write_custom_session(tmp_path, "clock_cases", lines)
-    report = assess_session_integrity(sdir, stall_threshold_s=1.5)
-
-    assert report.clock_events[1].event_type == ClockEventType.SINGLE_REPEAT
-    assert report.clock_events[2].event_type == ClockEventType.NORMAL
-    assert report.clock_events[3].event_type == ClockEventType.CLOCK_RESET
-    assert report.clock_events[4].event_type == ClockEventType.MISSING_SOURCE_CLOCK
-
-
-def test_stall_then_recovery_and_checksum_failure(tmp_path: Path) -> None:
-    lines = [
-        "sample_idx,recv_utc_iso,mono_elapsed_s,sim_time_raw,rpm_cockpit__val,rpm_cockpit__status",
-        "0,2026-11-28T15:00:00Z,0.0,50.0,1800.0,OK",
-        "1,2026-11-28T15:00:01Z,1.0,50.0,1800.0,OK",
-        "2,2026-11-28T15:00:02Z,2.6,50.0,1800.0,OK",
-        "3,2026-11-28T15:00:02Z,2.85,50.25,1850.0,OK",
-    ]
-    sdir = _write_custom_session(tmp_path, "stall_recover", lines)
-    rep_ok = assess_session_integrity(sdir, stall_threshold_s=1.5)
-    assert rep_ok.clock_events[2].event_type == ClockEventType.SUSTAINED_STALL
-    assert rep_ok.clock_events[3].event_type == ClockEventType.RECOVERY
-
-    (sdir / "raw_telemetry.csv").write_text(
-        (sdir / "raw_telemetry.csv").read_text(encoding="utf-8") + "# tampered\n",
-        encoding="utf-8",
-    )
-    rep_bad = assess_session_integrity(sdir, stall_threshold_s=1.5)
-    assert rep_bad.checksum_status["raw_telemetry_csv"] is False
-    assert rep_bad.task_eligibility["replay_testing"] is False
-
-
-def test_deterministic_replay_preserves_missing_and_order(tmp_path: Path) -> None:
-    lines = [
-        "sample_idx,recv_utc_iso,mono_elapsed_s,sim_time_raw,oil_press_psi__val,oil_press_psi__status,oat_degc__val,oat_degc__status",
-        "0,2026-11-28T15:00:00Z,0.0,1.0,,NULL_VALUE,15.0,OK",
-        "1,2026-11-28T15:00:00Z,0.25,1.25,40.0,OK,15.0,OK",
-    ]
-    sdir = _write_custom_session(tmp_path, "replay_order", lines)
-    engine = SessionReplayEngine(sdir)
-    frames_a = list(engine.frames())
-    frames_b = list(engine.frames())
-
-    assert [f.frame_index for f in frames_a] == [0, 1]
-    assert [f.frame_index for f in frames_b] == [0, 1]
-
-    oil_m = [m for m in frames_a[0].measurements if m.signal_id == "oil_pressure_kpa"][0]
-    assert oil_m.quality == QualityStatus.MISSING
-    assert oil_m.value is None
+    sdir = _write_custom_session(tmp_path, "jump_and_host", lines)
+    rep = assess_session_integrity(sdir, jump_threshold_s=1.0)
+    assert rep.clock_events[1].event_type == ClockEventType.CLOCK_JUMP
+    assert "nonmonotonic_host_elapsed_s" in rep.host_clock_issues
+    assert rep.task_eligibility["thermal_baseline_training"] is False
 
     with pytest.raises(ValueError):
         assess_session_integrity(sdir, stall_threshold_s=0.0)

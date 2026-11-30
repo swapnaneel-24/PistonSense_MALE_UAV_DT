@@ -1,4 +1,4 @@
-"""Session integrity, clock/quality assessment, deterministic fixtures, and replay (Task B-04)."""
+"""Session integrity, clock/quality assessment, deterministic fixtures, and replay (Task B-04R)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from pistonsense.adapters.xp12_raw_adapter import (
     map_telemetry_row_to_measurements,
     summarize_measurements,
 )
-from pistonsense.contracts import CanonicalMeasurement
+from pistonsense.contracts import CanonicalMeasurement, ProvenanceCategory, QualityStatus
 
 
 class ClockEventType(str, Enum):
@@ -48,8 +48,8 @@ class ClockEvent:
 class TimeInterval:
     """Host monotonic interval [start_mono_s, end_mono_s] with usability classification."""
 
-    start_mono_s: float
-    end_mono_s: float
+    start_mono_s: float | None
+    end_mono_s: float | None
     usable: bool
     reason: str
     row_count: int
@@ -69,11 +69,13 @@ class SessionIntegrityReport:
     effective_cadence_hz: float | None
     source_time_start_s: float | None
     source_time_end_s: float | None
-    checksum_status: dict[str, bool]
+    checksum_status: dict[str, bool | None]
+    host_clock_issues: list[str]
     clock_events: list[ClockEvent]
     channel_summaries: dict[str, dict[str, Any]]
     intervals: list[TimeInterval]
     task_eligibility: dict[str, bool]
+    configuration_id: str | None = None
     rejection_reasons: dict[str, list[str]] = field(default_factory=dict)
 
 
@@ -91,39 +93,6 @@ class MeasurementProvider(Protocol):
 
     def frames(self) -> Iterator[ReplayFrame]:
         ...
-
-
-class SessionReplayEngine:
-    """Deterministic replay engine over recorded raw_telemetry.csv + manifest.json."""
-
-    def __init__(self, session_dir: Path) -> None:
-        self.session_dir = session_dir
-        manifest_path = session_dir / "manifest.json"
-        csv_path = session_dir / "raw_telemetry.csv"
-        if not manifest_path.exists():
-            raise FileNotFoundError(f"Missing manifest.json in {session_dir}")
-        if not csv_path.exists():
-            raise FileNotFoundError(f"Missing raw_telemetry.csv in {session_dir}")
-
-        self.manifest: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
-        self.session_id: str = str(self.manifest.get("session_id") or session_dir.name)
-        self.source_id: str = str(
-            self.manifest.get("provenance_category") or DEFAULT_SOURCE_ID
-        )
-
-        with csv_path.open("r", newline="", encoding="utf-8") as fh:
-            self._rows: list[dict[str, str]] = list(csv.DictReader(fh))
-
-    def frames(self) -> Iterator[ReplayFrame]:
-        prev_sim_time: float | None = None
-        for idx, row in enumerate(self._rows):
-            meas, prev_sim_time = map_telemetry_row_to_measurements(
-                row,
-                session_id=self.session_id,
-                source_id=self.source_id,
-                prev_sim_time_s=prev_sim_time,
-            )
-            yield ReplayFrame(frame_index=idx, raw_row=dict(row), measurements=meas)
 
 
 def _sha256_bytes(path: Path) -> str:
@@ -147,26 +116,39 @@ def _parse_float(val: Any) -> float | None:
     return num if math.isfinite(num) else None
 
 
-def verify_manifest_artifacts(session_dir: Path, manifest: dict[str, Any]) -> dict[str, bool]:
-    """Verify SHA-256 checksums for declared artifacts without mutating session files."""
-    results: dict[str, bool] = {}
-    artifacts = manifest.get("artifacts")
-    if not isinstance(artifacts, dict):
-        return results
+def verify_manifest_artifacts(session_dir: Path, manifest: dict[str, Any]) -> dict[str, bool | None]:
+    """Verify SHA-256 checksums for declared artifacts without mutating session files.
 
+    Returns True (verified), False (mismatch/missing/invalid path), or None (unverified/absent).
+    """
+    results: dict[str, bool | None] = {}
+    artifacts = manifest.get("artifacts")
+    if not isinstance(artifacts, dict) or not artifacts:
+        return {"raw_telemetry_csv": None}
+
+    resolved_root = session_dir.resolve()
     for art_key, spec in artifacts.items():
+        key = str(art_key)
         if not isinstance(spec, dict):
+            results[key] = None
             continue
         rel_path = spec.get("path")
         expected_sha = spec.get("sha256")
         if not rel_path or not expected_sha:
+            results[key] = None
             continue
-        target = session_dir / str(rel_path)
-        if not target.exists() or not target.is_file():
-            results[str(art_key)] = False
-        else:
-            results[str(art_key)] = (_sha256_bytes(target).lower() == str(expected_sha).lower())
+        rel_obj = Path(str(rel_path))
+        if rel_obj.is_absolute():
+            results[key] = False
+            continue
+        target = (session_dir / rel_obj).resolve()
+        if resolved_root not in target.parents or not target.exists() or not target.is_file():
+            results[key] = False
+            continue
+        results[key] = (_sha256_bytes(target).lower() == str(expected_sha).lower())
 
+    if "raw_telemetry_csv" not in results:
+        results["raw_telemetry_csv"] = None
     return results
 
 
@@ -175,6 +157,7 @@ def assess_session_integrity(
     *,
     stall_threshold_s: float = 1.5,
     jump_threshold_s: float = 1.0,
+    required_thermal_signals: tuple[str, ...] = ("cht_deg_c", "oat_deg_c"),
 ) -> SessionIntegrityReport:
     """Assess session integrity, clock progression/stalls/resets, channel quality, and eligibility."""
     if stall_threshold_s <= 0.0:
@@ -188,9 +171,18 @@ def assess_session_integrity(
 
     session_id = str(manifest.get("session_id") or session_dir.name)
     provenance_category = str(manifest.get("provenance_category") or "UNKNOWN")
-    source_id = provenance_category if provenance_category != "UNKNOWN" else DEFAULT_SOURCE_ID
+    raw_source_id = manifest.get("source_id")
+    source_id = str(raw_source_id).strip() if raw_source_id else DEFAULT_SOURCE_ID
+    cfg_raw = manifest.get("configuration_id")
+    configuration_id = str(cfg_raw).strip() if cfg_raw else None
     observational_only = bool(manifest.get("observational_only", True))
     physical_engine_validated = bool(manifest.get("physical_engine_validated", False))
+
+    prov_enum = (
+        ProvenanceCategory.EMULATED
+        if "SYNTHETIC" in provenance_category.upper() or "EMULATED" in provenance_category.upper()
+        else ProvenanceCategory.NATIVE
+    )
 
     checksum_status = verify_manifest_artifacts(session_dir, manifest)
 
@@ -199,9 +191,27 @@ def assess_session_integrity(
 
     row_count = len(rows)
     mono_times: list[float | None] = [_parse_float(r.get("mono_elapsed_s")) for r in rows]
+    host_clock_issues: list[str] = []
+
+    missing_mono_count = sum(1 for m in mono_times if m is None)
+    if missing_mono_count > 0:
+        host_clock_issues.append(f"missing_mono_elapsed_s_rows:{missing_mono_count}")
+
+    nonmonotonic_host = False
+    prev_mono_valid: float | None = None
+    for m in mono_times:
+        if m is not None:
+            if prev_mono_valid is not None and m < prev_mono_valid:
+                nonmonotonic_host = True
+            prev_mono_valid = m
+    if nonmonotonic_host:
+        host_clock_issues.append("nonmonotonic_host_elapsed_s")
+
     valid_mono = [m for m in mono_times if m is not None]
     actual_host_duration_s = (
-        round(max(valid_mono) - min(valid_mono), 6) if len(valid_mono) >= 2 else None
+        round(max(valid_mono) - min(valid_mono), 6)
+        if (len(valid_mono) >= 2 and not nonmonotonic_host)
+        else None
     )
     effective_cadence_hz = (
         round((row_count - 1) / actual_host_duration_s, 3)
@@ -212,7 +222,7 @@ def assess_session_integrity(
     clock_events: list[ClockEvent] = []
     all_measurements: list[CanonicalMeasurement] = []
     prev_sim_time: float | None = None
-    stall_start_mono: float | None = None
+    repeat_start_mono: float | None = None
     in_sustained_stall = False
     valid_source_times: list[float] = []
 
@@ -221,6 +231,8 @@ def assess_session_integrity(
             row,
             session_id=session_id,
             source_id=source_id,
+            provenance=prov_enum,
+            configuration_id=configuration_id,
             prev_sim_time_s=prev_sim_time,
         )
         all_measurements.extend(row_meas)
@@ -231,7 +243,7 @@ def assess_session_integrity(
             src_now = _parse_float(row.get("sim_time_total_sec__val"))
 
         if src_now is None:
-            stall_start_mono = None
+            repeat_start_mono = None
             in_sustained_stall = False
             clock_events.append(
                 ClockEvent(
@@ -257,7 +269,7 @@ def assess_session_integrity(
             else:
                 delta_src = src_now - prev_sim_time
                 if delta_src < 0.0:
-                    stall_start_mono = None
+                    repeat_start_mono = None
                     in_sustained_stall = False
                     clock_events.append(
                         ClockEvent(
@@ -270,14 +282,14 @@ def assess_session_integrity(
                         )
                     )
                 elif delta_src == 0.0:
-                    if stall_start_mono is None:
-                        stall_start_mono = mono_now if mono_now is not None else float(idx)
+                    if repeat_start_mono is None:
+                        repeat_start_mono = mono_now
                     elapsed_stall = (
-                        (mono_now - stall_start_mono)
-                        if (mono_now is not None and stall_start_mono is not None)
-                        else 0.0
+                        round(mono_now - repeat_start_mono, 6)
+                        if (mono_now is not None and repeat_start_mono is not None and mono_now >= repeat_start_mono)
+                        else None
                     )
-                    if elapsed_stall >= stall_threshold_s:
+                    if elapsed_stall is not None and elapsed_stall >= stall_threshold_s:
                         in_sustained_stall = True
                         clock_events.append(
                             ClockEvent(
@@ -286,7 +298,7 @@ def assess_session_integrity(
                                 mono_elapsed_s=mono_now,
                                 source_time_s=src_now,
                                 delta_source_s=0.0,
-                                stalled_duration_s=round(elapsed_stall, 6),
+                                stalled_duration_s=elapsed_stall,
                                 detail="source clock unchanged across sustained interval",
                             )
                         )
@@ -298,8 +310,8 @@ def assess_session_integrity(
                                 mono_elapsed_s=mono_now,
                                 source_time_s=src_now,
                                 delta_source_s=0.0,
-                                stalled_duration_s=round(elapsed_stall, 6),
-                                detail="repeated source timestamp within stall threshold",
+                                stalled_duration_s=elapsed_stall,
+                                detail="repeated source timestamp before sustained threshold",
                             )
                         )
                 else:
@@ -335,41 +347,55 @@ def assess_session_integrity(
                                 delta_source_s=round(delta_src, 6),
                             )
                         )
-                    stall_start_mono = None
+                    repeat_start_mono = None
                     in_sustained_stall = False
 
         prev_sim_time = next_sim
 
     channel_summaries = summarize_measurements(all_measurements)
 
-    # Build contiguous usability intervals based on sustained stalls / resets / missing clock
+    # Retrospectively mark full sustained-stall runs (including onset row) as unusable offline
+    stalled_row_indices: set[int] = set()
+    sustained_indices = [e.row_index for e in clock_events if e.event_type == ClockEventType.SUSTAINED_STALL]
+    for s_idx in sustained_indices:
+        stalled_row_indices.add(s_idx)
+        back = s_idx - 1
+        while back >= 0 and clock_events[back].event_type == ClockEventType.SINGLE_REPEAT:
+            stalled_row_indices.add(back)
+            back -= 1
+
     intervals: list[TimeInterval] = []
     if row_count > 0:
-        def _row_usable(ev: ClockEvent) -> tuple[bool, str]:
-            if ev.event_type == ClockEventType.SUSTAINED_STALL:
+        def _row_usable(i: int, ev: ClockEvent) -> tuple[bool, str]:
+            if i in stalled_row_indices or ev.event_type == ClockEventType.SUSTAINED_STALL:
                 return False, "sustained_source_clock_stall"
             if ev.event_type == ClockEventType.CLOCK_RESET:
                 return False, "source_clock_reset"
+            if ev.event_type == ClockEventType.CLOCK_JUMP:
+                return False, "source_clock_jump_discontinuity"
             if ev.event_type == ClockEventType.MISSING_SOURCE_CLOCK:
                 return False, "missing_source_clock"
+            if mono_times[i] is None:
+                return False, "missing_host_monotonic_time"
             return True, "nominal_progression"
 
-        cur_usable, cur_reason = _row_usable(clock_events[0])
-        cur_start = mono_times[0] if mono_times[0] is not None else 0.0
-        cur_end = cur_start
+        cur_usable, cur_reason = _row_usable(0, clock_events[0])
+        cur_start = mono_times[0]
+        cur_end = mono_times[0]
         cur_count = 1
 
         for idx in range(1, row_count):
-            u, rsn = _row_usable(clock_events[idx])
-            m_val = mono_times[idx] if mono_times[idx] is not None else cur_end
+            u, rsn = _row_usable(idx, clock_events[idx])
+            m_val = mono_times[idx]
             if u == cur_usable and rsn == cur_reason:
-                cur_end = m_val
+                if m_val is not None:
+                    cur_end = m_val
                 cur_count += 1
             else:
                 intervals.append(
                     TimeInterval(
-                        start_mono_s=round(cur_start, 6),
-                        end_mono_s=round(cur_end, 6),
+                        start_mono_s=cur_start,
+                        end_mono_s=cur_end,
                         usable=cur_usable,
                         reason=cur_reason,
                         row_count=cur_count,
@@ -382,17 +408,20 @@ def assess_session_integrity(
 
         intervals.append(
             TimeInterval(
-                start_mono_s=round(cur_start, 6),
-                end_mono_s=round(cur_end, 6),
+                start_mono_s=cur_start,
+                end_mono_s=cur_end,
                 usable=cur_usable,
                 reason=cur_reason,
                 row_count=cur_count,
             )
         )
 
-    checksums_ok = all(checksum_status.values()) if checksum_status else True
-    has_sustained_stall = any(e.event_type == ClockEventType.SUSTAINED_STALL for e in clock_events)
+    raw_csv_checksum = checksum_status.get("raw_telemetry_csv")
+    checksums_verified = raw_csv_checksum is True and all(v is not False for v in checksum_status.values())
+    has_sustained_stall = len(stalled_row_indices) > 0
     has_reset = any(e.event_type == ClockEventType.CLOCK_RESET for e in clock_events)
+    has_jump = any(e.event_type == ClockEventType.CLOCK_JUMP for e in clock_events)
+    has_missing_clock = any(e.event_type == ClockEventType.MISSING_SOURCE_CLOCK for e in clock_events)
     has_invalid_or_missing_rows = any(
         (stats.get("invalid", 0) > 0) or (stats.get("missing", 0) > 0)
         for stats in channel_summaries.values()
@@ -401,28 +430,50 @@ def assess_session_integrity(
     replay_reasons: list[str] = []
     if row_count == 0:
         replay_reasons.append("zero_rows_recorded")
-    if not checksums_ok:
+    if raw_csv_checksum is False or any(v is False for v in checksum_status.values()):
         replay_reasons.append("artifact_checksum_mismatch")
+    elif not checksums_verified:
+        replay_reasons.append("artifact_checksum_unverified")
 
     thermal_reasons: list[str] = list(replay_reasons)
+    if nonmonotonic_host:
+        thermal_reasons.append("nonmonotonic_host_clock")
     if has_sustained_stall:
         thermal_reasons.append("sustained_source_clock_stall_detected")
     if has_reset:
         thermal_reasons.append("source_clock_reset_detected")
+    if has_jump:
+        thermal_reasons.append("source_clock_jump_detected")
+    if has_missing_clock:
+        thermal_reasons.append("missing_source_clock_detected")
     if has_invalid_or_missing_rows:
         thermal_reasons.append("missing_or_invalid_channel_observations_present")
 
+    present_sig_ids = {stats.get("signal_id") for stats in channel_summaries.values()}
+    for req_sig in required_thermal_signals:
+        if req_sig not in present_sig_ids:
+            thermal_reasons.append(f"missing_required_thermal_channel:{req_sig}")
+        else:
+            matching = [
+                s for s in channel_summaries.values() if s.get("signal_id") == req_sig and s.get("valid", 0) > 0
+            ]
+            if not matching:
+                thermal_reasons.append(f"no_valid_thermal_observations:{req_sig}")
+
     rpm_stats = channel_summaries.get("engine_rpm [rpm]")
-    rpm_has_nonzero = bool(
+    rpm_active = bool(
         rpm_stats
+        and rpm_stats.get("valid", 0) > 0
         and rpm_stats.get("max") is not None
-        and rpm_stats.get("min") is not None
-        and abs(float(rpm_stats["max"]) - float(rpm_stats["min"])) > 1.0
+        and float(rpm_stats["max"]) > 50.0
     )
+    if not rpm_active:
+        thermal_reasons.append("insufficient_active_engine_rpm_evidence")
 
     mech_reasons: list[str] = list(thermal_reasons)
-    if not rpm_has_nonzero:
-        mech_reasons.append("insufficient_rotational_speed_variation")
+    if not rpm_active:
+        mech_reasons.append("no_active_rotational_speed_observed")
+    mech_reasons.append("waveform_channel_not_present_in_macro_recording")
 
     task_eligibility = {
         "replay_testing": len(replay_reasons) == 0,
@@ -442,10 +493,12 @@ def assess_session_integrity(
         source_time_start_s=valid_source_times[0] if valid_source_times else None,
         source_time_end_s=valid_source_times[-1] if valid_source_times else None,
         checksum_status=checksum_status,
+        host_clock_issues=host_clock_issues,
         clock_events=clock_events,
         channel_summaries=channel_summaries,
         intervals=intervals,
         task_eligibility=task_eligibility,
+        configuration_id=configuration_id,
         rejection_reasons={
             "replay_testing": replay_reasons,
             "thermal_baseline_training": thermal_reasons,
@@ -454,8 +507,107 @@ def assess_session_integrity(
     )
 
 
+class SessionReplayEngine:
+    """Deterministic replay engine over recorded raw_telemetry.csv + manifest.json."""
+
+    def __init__(
+        self,
+        session_dir: Path,
+        *,
+        quality_aware: bool = False,
+        stall_threshold_s: float = 1.5,
+        jump_threshold_s: float = 1.0,
+    ) -> None:
+        self.session_dir = session_dir
+        self.quality_aware = quality_aware
+        self.stall_threshold_s = stall_threshold_s
+        self.jump_threshold_s = jump_threshold_s
+
+        manifest_path = session_dir / "manifest.json"
+        csv_path = session_dir / "raw_telemetry.csv"
+        if not manifest_path.exists():
+            raise FileNotFoundError(f"Missing manifest.json in {session_dir}")
+        if not csv_path.exists():
+            raise FileNotFoundError(f"Missing raw_telemetry.csv in {session_dir}")
+
+        self.manifest: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.session_id: str = str(self.manifest.get("session_id") or session_dir.name)
+        raw_source_id = self.manifest.get("source_id")
+        self.source_id: str = str(raw_source_id).strip() if raw_source_id else DEFAULT_SOURCE_ID
+        cfg_raw = self.manifest.get("configuration_id")
+        self.configuration_id: str | None = str(cfg_raw).strip() if cfg_raw else None
+
+        prov_raw = str(self.manifest.get("provenance_category") or "").upper()
+        self.provenance: ProvenanceCategory = (
+            ProvenanceCategory.EMULATED
+            if "SYNTHETIC" in prov_raw or "EMULATED" in prov_raw
+            else ProvenanceCategory.NATIVE
+        )
+
+        checksum_status = verify_manifest_artifacts(session_dir, self.manifest)
+        if checksum_status.get("raw_telemetry_csv") is False or any(
+            v is False for v in checksum_status.values()
+        ):
+            raise ValueError(f"Artifact checksum mismatch in session {session_dir}")
+
+        with csv_path.open("r", newline="", encoding="utf-8") as fh:
+            self._rows: list[dict[str, str]] = list(csv.DictReader(fh))
+
+        self._stalled_indices: set[int] = set()
+        if self.quality_aware and self._rows:
+            rep = assess_session_integrity(
+                session_dir,
+                stall_threshold_s=stall_threshold_s,
+                jump_threshold_s=jump_threshold_s,
+            )
+            for idx, ev in enumerate(rep.clock_events):
+                if ev.event_type == ClockEventType.SUSTAINED_STALL:
+                    self._stalled_indices.add(idx)
+                    back = idx - 1
+                    while back >= 0 and rep.clock_events[back].event_type == ClockEventType.SINGLE_REPEAT:
+                        self._stalled_indices.add(back)
+                        back -= 1
+
+    def frames(self) -> Iterator[ReplayFrame]:
+        prev_sim_time: float | None = None
+        for idx, row in enumerate(self._rows):
+            meas, prev_sim_time = map_telemetry_row_to_measurements(
+                row,
+                session_id=self.session_id,
+                source_id=self.source_id,
+                provenance=self.provenance,
+                configuration_id=self.configuration_id,
+                prev_sim_time_s=prev_sim_time,
+            )
+            if self.quality_aware and idx in self._stalled_indices:
+                adjusted: list[CanonicalMeasurement] = []
+                for m in meas:
+                    if m.quality == QualityStatus.VALID:
+                        extra_copy = dict(m.extra or {})
+                        extra_copy["marked_stale_by_sustained_stall"] = True
+                        adjusted.append(
+                            CanonicalMeasurement(
+                                signal_id=m.signal_id,
+                                value=None,
+                                unit=m.unit,
+                                provenance=m.provenance,
+                                quality=QualityStatus.STALE,
+                                timestamps=m.timestamps,
+                                source_id=m.source_id,
+                                session_id=m.session_id,
+                                shaft_reference=m.shaft_reference,
+                                extra=extra_copy,
+                            )
+                        )
+                    else:
+                        adjusted.append(m)
+                meas = adjusted
+
+            yield ReplayFrame(frame_index=idx, raw_row=dict(row), measurements=meas)
+
+
 def build_pilot_freeze_fixture_session(target_dir: Path) -> Path:
-    """Create a lightweight synthetic session fixture reproducing the pilot clock-freeze pattern."""
+    """Create a synthetic development session fixture reproducing the pilot clock-freeze pattern."""
     session_dir = target_dir / "xp12_freeze_fixture"
     session_dir.mkdir(parents=True, exist_ok=True)
 
@@ -489,10 +641,13 @@ def build_pilot_freeze_fixture_session(target_dir: Path) -> Path:
     manifest: dict[str, Any] = {
         "manifest_schema": "pistonsense.raw_recording_manifest.v0.1-draft",
         "session_id": "xp12_freeze_fixture",
+        "source_id": "synthetic_freeze_fixture",
+        "configuration_id": "xp12_rotax914f_surrogate_v1_fixture",
+        "development_only": True,
         "observational_only": True,
         "physical_engine_validated": False,
-        "provenance_category": "SIMULATED_NATIVE_XPLANE12",
-        "aircraft_label": "EXPERIMENTAL_PISTON_SURROGATE",
+        "provenance_category": "SYNTHETIC_DEVELOPMENT_FIXTURE",
+        "aircraft_label": "EXPERIMENTAL_PISTON_SURROGATE_FIXTURE",
         "engine_configuration_note": "ROTAX_914_SURROGATE_UNVERIFIED",
         "artifacts": {
             "registry_json": {"path": "dataref_registry.json", "sha256": _sha256_bytes(reg_path)},

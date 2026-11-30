@@ -33,8 +33,8 @@ CHANNEL_SPECS: dict[str, tuple[str, str, Any]] = {
     "oil_press_psi": ("oil_pressure_kpa", "kPa", lambda v: v * PSI_TO_KPA),
     "fuel_flow_kg_sec": ("fuel_flow_kg_s", "kg/s", None),
     "oat_degc": ("oat_deg_c", "deg_C", None),
-    "tas_mps": ("airspeed_m_s", "m/s", None),
-    "ias_kts_pilot": ("airspeed_m_s", "m/s", lambda v: v * KTS_TO_MPS),
+    "tas_mps": ("true_airspeed_m_s", "m/s", None),
+    "ias_kts_pilot": ("indicated_airspeed_m_s", "m/s", lambda v: v * KTS_TO_MPS),
     "baro_pa": ("atmospheric_pressure_kpa", "kPa", lambda v: v / 1000.0),
 }
 
@@ -57,6 +57,8 @@ def map_telemetry_row_to_measurements(
     *,
     session_id: str,
     source_id: str = DEFAULT_SOURCE_ID,
+    provenance: ProvenanceCategory = ProvenanceCategory.NATIVE,
+    configuration_id: str | None = None,
     prev_sim_time_s: float | None = None,
 ) -> tuple[list[CanonicalMeasurement], float | None]:
     """Convert one raw_telemetry.csv row into CanonicalMeasurement records.
@@ -110,11 +112,17 @@ def map_telemetry_row_to_measurements(
         extra: dict[str, Any] = {
             "raw_alias": alias,
             "raw_status": raw_status or "UNKNOWN",
+            "timing_basis": "row_sim_clock_and_host_poll_approx",
         }
+        if configuration_id:
+            extra["configuration_id"] = configuration_id
         if sample_idx_raw:
             extra["sample_idx"] = sample_idx_raw
         if row.get(f"{alias}__dims"):
             extra["raw_dims"] = str(row[f"{alias}__dims"])
+        fetch_ms = _parse_optional_float(row.get(f"{alias}__fetch_ms"))
+        if fetch_ms is not None:
+            extra["request_duration_ms"] = fetch_ms
         if sim_clock_stalled:
             extra["sim_clock_unchanged_from_prev_row"] = True
 
@@ -123,7 +131,7 @@ def map_telemetry_row_to_measurements(
                 signal_id=signal_id,
                 value=final_val,
                 unit=unit,
-                provenance=ProvenanceCategory.NATIVE,
+                provenance=provenance,
                 quality=quality,
                 timestamps=ts,
                 source_id=source_id,
@@ -144,7 +152,17 @@ def load_and_map_session(session_dir: Path) -> list[CanonicalMeasurement]:
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     session_id = str(manifest.get("session_id") or session_dir.name)
-    source_id = str(manifest.get("provenance_category") or DEFAULT_SOURCE_ID)
+    raw_source_id = manifest.get("source_id")
+    source_id = str(raw_source_id).strip() if raw_source_id else DEFAULT_SOURCE_ID
+    cfg_raw = manifest.get("configuration_id")
+    configuration_id = str(cfg_raw).strip() if cfg_raw else None
+
+    prov_raw = str(manifest.get("provenance_category") or "").upper()
+    provenance = (
+        ProvenanceCategory.EMULATED
+        if "SYNTHETIC" in prov_raw or "EMULATED" in prov_raw
+        else ProvenanceCategory.NATIVE
+    )
 
     all_measurements: list[CanonicalMeasurement] = []
     prev_sim_time: float | None = None
@@ -156,6 +174,8 @@ def load_and_map_session(session_dir: Path) -> list[CanonicalMeasurement]:
                 row,
                 session_id=session_id,
                 source_id=source_id,
+                provenance=provenance,
+                configuration_id=configuration_id,
                 prev_sim_time_s=prev_sim_time,
             )
             all_measurements.extend(row_meas)
