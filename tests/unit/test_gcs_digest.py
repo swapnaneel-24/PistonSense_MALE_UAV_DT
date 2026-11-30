@@ -2,7 +2,14 @@
 
 import pytest
 
-from pistonsense.edge import EdgeHealthState, EdgeHealthSummary
+from pistonsense.edge import (
+    EdgeAdvisoryEvidence,
+    EdgeAssessmentApplicability,
+    EdgeDataQuality,
+    EdgeHealthState,
+    EdgeHealthSummary,
+    EdgeMechanicalStatus,
+)
 from pistonsense.gcs import build_gcs_session_digest, render_gcs_digest_markdown
 from pistonsense.integrity import SessionIntegrityReport
 
@@ -31,6 +38,10 @@ def test_gcs_digest_rollup_and_markdown_rendering() -> None:
     w1 = EdgeHealthSummary(
         session_id="gcs_sess_01",
         state=EdgeHealthState.NOMINAL,
+        data_quality=EdgeDataQuality.NOMINAL,
+        advisory_evidence=EdgeAdvisoryEvidence.NONE,
+        assessment_applicability=EdgeAssessmentApplicability.LIMITED_EXPERIMENTAL,
+        mechanical_status=EdgeMechanicalStatus.VALID_OBSERVED,
         observational_only=True,
         physical_engine_validated=False,
         valid_residual_count=3,
@@ -44,6 +55,10 @@ def test_gcs_digest_rollup_and_markdown_rendering() -> None:
     w2 = EdgeHealthSummary(
         session_id="gcs_sess_01",
         state=EdgeHealthState.DEGRADED_QUALITY,
+        data_quality=EdgeDataQuality.DEGRADED,
+        advisory_evidence=EdgeAdvisoryEvidence.NONE,
+        assessment_applicability=EdgeAssessmentApplicability.INSUFFICIENT,
+        mechanical_status=EdgeMechanicalStatus.NOT_PROVIDED,
         observational_only=True,
         physical_engine_validated=False,
         valid_residual_count=1,
@@ -71,6 +86,10 @@ def test_gcs_digest_rollup_and_markdown_rendering() -> None:
     mismatch_w = EdgeHealthSummary(
         session_id="other_sess",
         state=EdgeHealthState.NOMINAL,
+        data_quality=EdgeDataQuality.NOMINAL,
+        advisory_evidence=EdgeAdvisoryEvidence.NONE,
+        assessment_applicability=EdgeAssessmentApplicability.LIMITED_EXPERIMENTAL,
+        mechanical_status=EdgeMechanicalStatus.NOT_PROVIDED,
         observational_only=True,
         physical_engine_validated=False,
         valid_residual_count=1,
