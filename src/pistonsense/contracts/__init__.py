@@ -9,6 +9,7 @@ from pistonsense.contracts.measurement import (
     ShaftReference,
     TimestampBundle,
     WaveformBlockContract,
+    normalize_enum_value,
 )
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "ShaftReference",
     "TimestampBundle",
     "WaveformBlockContract",
+    "normalize_enum_value",
 ]

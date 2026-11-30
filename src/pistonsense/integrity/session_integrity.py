@@ -14,6 +14,7 @@ from typing import Any, Iterator, Protocol
 from pistonsense.adapters.xp12_raw_adapter import (
     DEFAULT_SOURCE_ID,
     map_telemetry_row_to_measurements,
+    resolve_manifest_provenance,
     summarize_measurements,
 )
 from pistonsense.contracts import CanonicalMeasurement, ProvenanceCategory, QualityStatus
@@ -77,6 +78,7 @@ class SessionIntegrityReport:
     task_eligibility: dict[str, bool]
     configuration_id: str | None = None
     rejection_reasons: dict[str, list[str]] = field(default_factory=dict)
+    sequence_issues: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -116,17 +118,39 @@ def _parse_float(val: Any) -> float | None:
     return num if math.isfinite(num) else None
 
 
-def verify_manifest_artifacts(session_dir: Path, manifest: dict[str, Any]) -> dict[str, bool | None]:
+def _parse_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    txt = str(val).strip()
+    if txt == "":
+        return None
+    try:
+        return int(txt)
+    except ValueError:
+        return None
+
+
+def verify_manifest_artifacts(
+    session_dir: Path,
+    manifest: dict[str, Any],
+    *,
+    required_artifacts: tuple[str, ...] = ("raw_telemetry_csv",),
+) -> dict[str, bool | None]:
     """Verify SHA-256 checksums for declared artifacts without mutating session files.
 
+    Binds raw_telemetry_csv verification directly to session_dir / 'raw_telemetry.csv'.
     Returns True (verified), False (mismatch/missing/invalid path), or None (unverified/absent).
     """
     results: dict[str, bool | None] = {}
     artifacts = manifest.get("artifacts")
     if not isinstance(artifacts, dict) or not artifacts:
-        return {"raw_telemetry_csv": None}
+        for req in required_artifacts:
+            results[req] = None
+        return results
 
     resolved_root = session_dir.resolve()
+    canonical_csv = (session_dir / "raw_telemetry.csv").resolve()
+
     for art_key, spec in artifacts.items():
         key = str(art_key)
         if not isinstance(spec, dict):
@@ -145,11 +169,34 @@ def verify_manifest_artifacts(session_dir: Path, manifest: dict[str, Any]) -> di
         if resolved_root not in target.parents or not target.exists() or not target.is_file():
             results[key] = False
             continue
+        if key == "raw_telemetry_csv" and target != canonical_csv:
+            results[key] = False
+            continue
         results[key] = (_sha256_bytes(target).lower() == str(expected_sha).lower())
 
-    if "raw_telemetry_csv" not in results:
-        results["raw_telemetry_csv"] = None
+    for req in required_artifacts:
+        if req not in results:
+            results[req] = None
     return results
+
+
+def _detect_sequence_issues(rows: list[dict[str, str]]) -> list[str]:
+    issues: list[str] = []
+    prev_idx: int | None = None
+    for pos, r in enumerate(rows):
+        parsed = _parse_int(r.get("sample_idx"))
+        if parsed is None:
+            issues.append(f"missing_or_invalid_sample_idx_at_row:{pos}")
+            continue
+        if prev_idx is not None:
+            if parsed == prev_idx:
+                issues.append(f"duplicate_sample_idx:{parsed}_at_row:{pos}")
+            elif parsed < prev_idx:
+                issues.append(f"out_of_order_sample_idx:{parsed}_after_{prev_idx}_at_row:{pos}")
+            elif parsed > prev_idx + 1:
+                issues.append(f"gap_in_sample_idx:{prev_idx}_to_{parsed}_at_row:{pos}")
+        prev_idx = parsed
+    return issues
 
 
 def assess_session_integrity(
@@ -160,10 +207,10 @@ def assess_session_integrity(
     required_thermal_signals: tuple[str, ...] = ("cht_deg_c", "oat_deg_c"),
 ) -> SessionIntegrityReport:
     """Assess session integrity, clock progression/stalls/resets, channel quality, and eligibility."""
-    if stall_threshold_s <= 0.0:
-        raise ValueError("stall_threshold_s must be positive")
-    if jump_threshold_s <= 0.0:
-        raise ValueError("jump_threshold_s must be positive")
+    if stall_threshold_s <= 0.0 or not math.isfinite(stall_threshold_s):
+        raise ValueError("stall_threshold_s must be positive and finite")
+    if jump_threshold_s <= 0.0 or not math.isfinite(jump_threshold_s):
+        raise ValueError("jump_threshold_s must be positive and finite")
 
     manifest_path = session_dir / "manifest.json"
     csv_path = session_dir / "raw_telemetry.csv"
@@ -178,11 +225,7 @@ def assess_session_integrity(
     observational_only = bool(manifest.get("observational_only", True))
     physical_engine_validated = bool(manifest.get("physical_engine_validated", False))
 
-    prov_enum = (
-        ProvenanceCategory.EMULATED
-        if "SYNTHETIC" in provenance_category.upper() or "EMULATED" in provenance_category.upper()
-        else ProvenanceCategory.NATIVE
-    )
+    prov_enum = resolve_manifest_provenance(provenance_category)
 
     checksum_status = verify_manifest_artifacts(session_dir, manifest)
 
@@ -190,6 +233,7 @@ def assess_session_integrity(
         rows = list(csv.DictReader(fh))
 
     row_count = len(rows)
+    sequence_issues = _detect_sequence_issues(rows)
     mono_times: list[float | None] = [_parse_float(r.get("mono_elapsed_s")) for r in rows]
     host_clock_issues: list[str] = []
 
@@ -436,6 +480,8 @@ def assess_session_integrity(
         replay_reasons.append("artifact_checksum_unverified")
 
     thermal_reasons: list[str] = list(replay_reasons)
+    if missing_mono_count > 0:
+        thermal_reasons.append("missing_host_monotonic_time")
     if nonmonotonic_host:
         thermal_reasons.append("nonmonotonic_host_clock")
     if has_sustained_stall:
@@ -504,22 +550,30 @@ def assess_session_integrity(
             "thermal_baseline_training": thermal_reasons,
             "mechanical_dsp_training": mech_reasons,
         },
+        sequence_issues=sequence_issues,
     )
 
 
 class SessionReplayEngine:
-    """Deterministic replay engine over recorded raw_telemetry.csv + manifest.json."""
+    """Deterministic replay engine supporting raw, retrospective offline-cleaned, and causal modes."""
 
     def __init__(
         self,
         session_dir: Path,
         *,
         quality_aware: bool = False,
+        replay_mode: str | None = None,
         stall_threshold_s: float = 1.5,
         jump_threshold_s: float = 1.0,
     ) -> None:
         self.session_dir = session_dir
-        self.quality_aware = quality_aware
+        if replay_mode is None:
+            self.replay_mode = "offline_cleaned" if quality_aware else "raw_diagnostic"
+        else:
+            if replay_mode not in {"raw_diagnostic", "offline_cleaned", "causal"}:
+                raise ValueError(f"Unsupported replay_mode: {replay_mode!r}")
+            self.replay_mode = replay_mode
+        self.quality_aware = self.replay_mode in {"offline_cleaned", "causal"}
         self.stall_threshold_s = stall_threshold_s
         self.jump_threshold_s = jump_threshold_s
 
@@ -536,13 +590,7 @@ class SessionReplayEngine:
         self.source_id: str = str(raw_source_id).strip() if raw_source_id else DEFAULT_SOURCE_ID
         cfg_raw = self.manifest.get("configuration_id")
         self.configuration_id: str | None = str(cfg_raw).strip() if cfg_raw else None
-
-        prov_raw = str(self.manifest.get("provenance_category") or "").upper()
-        self.provenance: ProvenanceCategory = (
-            ProvenanceCategory.EMULATED
-            if "SYNTHETIC" in prov_raw or "EMULATED" in prov_raw
-            else ProvenanceCategory.NATIVE
-        )
+        self.provenance: ProvenanceCategory = resolve_manifest_provenance(self.manifest.get("provenance_category"))
 
         checksum_status = verify_manifest_artifacts(session_dir, self.manifest)
         if checksum_status.get("raw_telemetry_csv") is False or any(
@@ -553,8 +601,8 @@ class SessionReplayEngine:
         with csv_path.open("r", newline="", encoding="utf-8") as fh:
             self._rows: list[dict[str, str]] = list(csv.DictReader(fh))
 
-        self._stalled_indices: set[int] = set()
-        if self.quality_aware and self._rows:
+        self._retrospective_stalled_indices: set[int] = set()
+        if self.replay_mode == "offline_cleaned" and self._rows:
             rep = assess_session_integrity(
                 session_dir,
                 stall_threshold_s=stall_threshold_s,
@@ -562,16 +610,18 @@ class SessionReplayEngine:
             )
             for idx, ev in enumerate(rep.clock_events):
                 if ev.event_type == ClockEventType.SUSTAINED_STALL:
-                    self._stalled_indices.add(idx)
+                    self._retrospective_stalled_indices.add(idx)
                     back = idx - 1
                     while back >= 0 and rep.clock_events[back].event_type == ClockEventType.SINGLE_REPEAT:
-                        self._stalled_indices.add(back)
+                        self._retrospective_stalled_indices.add(back)
                         back -= 1
 
     def frames(self) -> Iterator[ReplayFrame]:
         prev_sim_time: float | None = None
+        repeat_start_mono: float | None = None
+
         for idx, row in enumerate(self._rows):
-            meas, prev_sim_time = map_telemetry_row_to_measurements(
+            meas, next_sim = map_telemetry_row_to_measurements(
                 row,
                 session_id=self.session_id,
                 source_id=self.source_id,
@@ -579,12 +629,34 @@ class SessionReplayEngine:
                 configuration_id=self.configuration_id,
                 prev_sim_time_s=prev_sim_time,
             )
-            if self.quality_aware and idx in self._stalled_indices:
+
+            mark_stale_now = False
+            if self.replay_mode == "offline_cleaned":
+                mark_stale_now = idx in self._retrospective_stalled_indices
+            elif self.replay_mode == "causal":
+                src_now = _parse_float(row.get("sim_time_raw"))
+                if src_now is None:
+                    src_now = _parse_float(row.get("sim_time_total_sec__val"))
+                mono_now = _parse_float(row.get("mono_elapsed_s"))
+                if src_now is not None and prev_sim_time is not None and src_now == prev_sim_time:
+                    if repeat_start_mono is None:
+                        repeat_start_mono = mono_now
+                    if (
+                        mono_now is not None
+                        and repeat_start_mono is not None
+                        and (mono_now - repeat_start_mono) >= self.stall_threshold_s
+                    ):
+                        mark_stale_now = True
+                else:
+                    repeat_start_mono = None
+
+            if mark_stale_now:
                 adjusted: list[CanonicalMeasurement] = []
                 for m in meas:
                     if m.quality == QualityStatus.VALID:
                         extra_copy = dict(m.extra or {})
                         extra_copy["marked_stale_by_sustained_stall"] = True
+                        extra_copy["replay_mode"] = self.replay_mode
                         adjusted.append(
                             CanonicalMeasurement(
                                 signal_id=m.signal_id,
@@ -603,6 +675,7 @@ class SessionReplayEngine:
                         adjusted.append(m)
                 meas = adjusted
 
+            prev_sim_time = next_sim
             yield ReplayFrame(frame_index=idx, raw_row=dict(row), measurements=meas)
 
 

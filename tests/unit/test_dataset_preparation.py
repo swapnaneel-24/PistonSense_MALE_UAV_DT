@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from pistonsense.contracts import (
     CanonicalMeasurement,
     ProvenanceCategory,
@@ -15,6 +17,10 @@ from pistonsense.dataset import (
     select_eligible_sessions,
 )
 from pistonsense.integrity import (
+    ClockEvent,
+    ClockEventType,
+    SessionIntegrityReport,
+    TimeInterval,
     assess_session_integrity,
     build_pilot_freeze_fixture_session,
 )
@@ -30,13 +36,34 @@ def test_select_eligible_sessions_rejects_fixture_and_stalled_session(tmp_path: 
     assert len(rejected) == 1
     assert rejected[0][0] == "xp12_freeze_fixture"
 
+    false_elig_empty_reasons = SessionIntegrityReport(
+        session_id="sess_bad",
+        source_id="xp12",
+        provenance_category="SIMULATED_NATIVE_XPLANE12",
+        observational_only=True,
+        physical_engine_validated=False,
+        row_count=2,
+        actual_host_duration_s=0.5,
+        effective_cadence_hz=4.0,
+        source_time_start_s=0.0,
+        source_time_end_s=0.5,
+        checksum_status={"raw_telemetry_csv": True},
+        host_clock_issues=[],
+        clock_events=[],
+        channel_summaries={},
+        intervals=[],
+        task_eligibility={"thermal_baseline_training": False},
+        rejection_reasons={"thermal_baseline_training": []},
+    )
+    elig2, rej2 = select_eligible_sessions(
+        [SessionCandidate(session_id="sess_bad", lineage_id="lin_b", report=false_elig_empty_reasons)],
+        task="thermal_baseline_training",
+    )
+    assert elig2 == []
+    assert len(rej2) == 1
+
 
 def test_lineage_grouping_keeps_same_lineage_together_and_windows_causal() -> None:
-    # Build two sessions under the same lineage_id with an eligible-looking report
-    sdir_tmp = None
-    _ = sdir_tmp
-    from pistonsense.integrity import ClockEvent, ClockEventType, SessionIntegrityReport, TimeInterval
-
     good_rep_1 = SessionIntegrityReport(
         session_id="sess_a1",
         source_id="xp12",
@@ -89,8 +116,12 @@ def test_lineage_grouping_keeps_same_lineage_together_and_windows_causal() -> No
         {x.session_id for x in part.validation},
         {x.session_id for x in part.test},
     ]
-    # Either both sessions are in the same partition or none split across sets
     assert sum(1 for s in all_ids_in_splits if len(s) > 0) == 1
+
+    # Duplicate session under conflicting lineage must be rejected
+    c1_conflict = SessionCandidate(session_id="sess_a1", lineage_id="other_lineage", report=good_rep_1)
+    with pytest.raises(ValueError):
+        partition_sessions_by_lineage([c1, c1_conflict], seed=7)
 
     obs = [
         CanonicalMeasurement(
@@ -99,7 +130,7 @@ def test_lineage_grouping_keeps_same_lineage_together_and_windows_causal() -> No
             unit="deg_C",
             provenance=ProvenanceCategory.NATIVE,
             quality=QualityStatus.VALID,
-            timestamps=TimestampBundle(source_time_s=0.0),
+            timestamps=TimestampBundle(source_time_s=0.0, available_time_s=0.0),
             source_id="xp12",
             session_id="sess_a1",
         ),
@@ -109,7 +140,7 @@ def test_lineage_grouping_keeps_same_lineage_together_and_windows_causal() -> No
             unit="deg_C",
             provenance=ProvenanceCategory.NATIVE,
             quality=QualityStatus.MISSING,
-            timestamps=TimestampBundle(source_time_s=1.0),
+            timestamps=TimestampBundle(source_time_s=1.0, available_time_s=1.0),
             source_id="xp12",
             session_id="sess_a1",
         ),

@@ -22,6 +22,16 @@ INHG_TO_KPA = 3.3863886666667
 PSI_TO_KPA = 6.894757293168361
 KTS_TO_MPS = 0.5144444444444445
 
+_SUPPORTED_PROVENANCE_MAP: dict[str, ProvenanceCategory] = {
+    "NATIVE": ProvenanceCategory.NATIVE,
+    "SIMULATED_NATIVE_XPLANE12": ProvenanceCategory.NATIVE,
+    "EMULATED": ProvenanceCategory.EMULATED,
+    "SYNTHETIC": ProvenanceCategory.EMULATED,
+    "SYNTHETIC_DEVELOPMENT_FIXTURE": ProvenanceCategory.EMULATED,
+    "DERIVED": ProvenanceCategory.DERIVED,
+    "PREDICTED": ProvenanceCategory.PREDICTED,
+}
+
 # Maps raw CSV channel alias -> (canonical_signal_id, canonical_unit, raw_to_canonical_fn | None)
 CHANNEL_SPECS: dict[str, tuple[str, str, Any]] = {
     "rpm_cockpit": ("engine_rpm", "rpm", None),
@@ -37,6 +47,16 @@ CHANNEL_SPECS: dict[str, tuple[str, str, Any]] = {
     "ias_kts_pilot": ("indicated_airspeed_m_s", "m/s", lambda v: v * KTS_TO_MPS),
     "baro_pa": ("atmospheric_pressure_kpa", "kPa", lambda v: v / 1000.0),
 }
+
+
+def resolve_manifest_provenance(raw_prov: Any) -> ProvenanceCategory:
+    """Resolve manifest provenance explicitly; reject unknown/unmapped provenance strings."""
+    if not isinstance(raw_prov, str) or not raw_prov.strip():
+        raise ValueError(f"Unsupported or missing provenance_category: {raw_prov!r}")
+    key = raw_prov.strip().upper()
+    if key not in _SUPPORTED_PROVENANCE_MAP:
+        raise ValueError(f"Unsupported provenance_category '{raw_prov}'; cannot promote unknown value")
+    return _SUPPORTED_PROVENANCE_MAP[key]
 
 
 def _parse_optional_float(raw: Any) -> float | None:
@@ -80,6 +100,9 @@ def map_telemetry_row_to_measurements(
         source_time_s=source_time_s,
         recv_utc_iso=recv_utc,
         mono_elapsed_s=mono_elapsed,
+        clock_domain="xplane_source_and_host_mono",
+        observed_time_s=source_time_s,
+        available_time_s=mono_elapsed if mono_elapsed is not None else source_time_s,
     )
 
     measurements: list[CanonicalMeasurement] = []
@@ -113,6 +136,7 @@ def map_telemetry_row_to_measurements(
             "raw_alias": alias,
             "raw_status": raw_status or "UNKNOWN",
             "timing_basis": "row_sim_clock_and_host_poll_approx",
+            "transport_valid_only": quality == QualityStatus.VALID,
         }
         if configuration_id:
             extra["configuration_id"] = configuration_id
@@ -157,12 +181,7 @@ def load_and_map_session(session_dir: Path) -> list[CanonicalMeasurement]:
     cfg_raw = manifest.get("configuration_id")
     configuration_id = str(cfg_raw).strip() if cfg_raw else None
 
-    prov_raw = str(manifest.get("provenance_category") or "").upper()
-    provenance = (
-        ProvenanceCategory.EMULATED
-        if "SYNTHETIC" in prov_raw or "EMULATED" in prov_raw
-        else ProvenanceCategory.NATIVE
-    )
+    provenance = resolve_manifest_provenance(manifest.get("provenance_category"))
 
     all_measurements: list[CanonicalMeasurement] = []
     prev_sim_time: float | None = None

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import random
 from dataclasses import dataclass
+from typing import Iterator
 
 from pistonsense.contracts import (
     CanonicalMeasurement,
@@ -13,6 +14,12 @@ from pistonsense.contracts import (
     ShaftReference,
     TimestampBundle,
 )
+
+
+def _finite(val: float, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+        raise ValueError(f"{name} must be a finite number, got {val!r}")
+    return float(val)
 
 
 @dataclass(frozen=True)
@@ -35,23 +42,70 @@ class EmulatorConfig:
     missing_step_indices: tuple[int, ...] = ()
     stale_step_indices: tuple[int, ...] = ()
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.session_id, str) or not self.session_id.strip():
+            raise ValueError("session_id must be a non-empty string")
+        if not isinstance(self.source_id, str) or not self.source_id.strip():
+            raise ValueError("source_id must be a non-empty string")
+        if isinstance(self.seed, bool) or not isinstance(self.seed, int):
+            raise ValueError("seed must be an integer")
+        if isinstance(self.num_steps, bool) or not isinstance(self.num_steps, int) or self.num_steps <= 0:
+            raise ValueError("num_steps must be a positive integer")
+        if _finite(self.dt_s, "dt_s") <= 0.0:
+            raise ValueError("dt_s must be positive")
+        for field_name in (
+            "base_rpm",
+            "rpm_amplitude",
+            "base_cht_c",
+            "base_oat_c",
+            "base_map_kpa",
+            "base_tas_m_s",
+        ):
+            _finite(getattr(self, field_name), field_name)
+        for noise_field in ("noise_std_rpm", "noise_std_cht_c"):
+            if _finite(getattr(self, noise_field), noise_field) < 0.0:
+                raise ValueError(f"{noise_field} cannot be negative")
+        for idx_field in ("missing_step_indices", "stale_step_indices"):
+            for idx in getattr(self, idx_field):
+                if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0 or idx >= self.num_steps:
+                    raise ValueError(f"{idx_field} contains out-of-range index {idx!r} for num_steps={self.num_steps}")
+
 
 @dataclass(frozen=True)
 class EmulatedStep:
-    """One emulated time step: runtime canonical measurements + offline-only reference tags."""
+    """Offline evaluation step holding canonical items plus separate offline reference tags."""
 
     step_index: int
     time_s: float
-    measurements: list[CanonicalMeasurement]
+    measurements: tuple[CanonicalMeasurement, ...]
     offline_reference: dict[str, object]
 
 
+class RuntimeEmulatedStream:
+    """Runtime-facing measurement provider that never exposes offline_reference or seed."""
+
+    def __init__(self, config: EmulatorConfig) -> None:
+        self._steps = generate_emulated_stream(config)
+
+    def measurements(self) -> list[CanonicalMeasurement]:
+        out: list[CanonicalMeasurement] = []
+        for step in self._steps:
+            out.extend(step.measurements)
+        return out
+
+    def __iter__(self) -> Iterator[CanonicalMeasurement]:
+        return iter(self.measurements())
+
+
+def iter_runtime_measurements(config: EmulatorConfig) -> Iterator[CanonicalMeasurement]:
+    """Yield only runtime CanonicalMeasurement observations without offline_reference objects."""
+    return iter(RuntimeEmulatedStream(config))
+
+
 def generate_emulated_stream(config: EmulatorConfig) -> list[EmulatedStep]:
-    """Generate a deterministic sequence of EmulatedStep records without hidden leak into runtime items."""
-    if config.num_steps <= 0:
-        raise ValueError("num_steps must be positive")
-    if config.dt_s <= 0.0 or not math.isfinite(config.dt_s):
-        raise ValueError("dt_s must be positive and finite")
+    """Generate a deterministic sequence of EmulatedStep records for offline test/evaluation use."""
+    if not isinstance(config, EmulatorConfig):
+        raise ValueError("config must be an EmulatorConfig instance")
 
     rng = random.Random(config.seed)
     missing_set = set(config.missing_step_indices)
@@ -60,7 +114,14 @@ def generate_emulated_stream(config: EmulatorConfig) -> list[EmulatedStep]:
     steps: list[EmulatedStep] = []
     for idx in range(config.num_steps):
         t_s = round(idx * config.dt_s, 6)
-        ts = TimestampBundle(source_time_s=t_s, mono_elapsed_s=t_s)
+        ts = TimestampBundle(
+            source_time_s=t_s,
+            mono_elapsed_s=t_s,
+            clock_domain="emulated_source_time",
+            continuity_segment_id=f"{config.session_id}:seg0",
+            observed_time_s=t_s,
+            available_time_s=t_s,
+        )
 
         phase = 2.0 * math.pi * idx / max(1, config.num_steps)
         ideal_rpm = config.base_rpm + config.rpm_amplitude * math.sin(phase)
@@ -72,6 +133,7 @@ def generate_emulated_stream(config: EmulatorConfig) -> list[EmulatedStep]:
         rpm_val = ideal_rpm + rng.gauss(0.0, config.noise_std_rpm)
         cht_val = ideal_cht + rng.gauss(0.0, config.noise_std_cht_c)
 
+        # Precedence when an index appears in both sets: MISSING > STALE > VALID.
         if idx in missing_set:
             cht_m = CanonicalMeasurement(
                 signal_id="cht_deg_c",
@@ -155,7 +217,7 @@ def generate_emulated_stream(config: EmulatorConfig) -> list[EmulatedStep]:
             EmulatedStep(
                 step_index=idx,
                 time_s=t_s,
-                measurements=[rpm_m, cht_m, oat_m, map_m, tas_m],
+                measurements=(rpm_m, cht_m, oat_m, map_m, tas_m),
                 offline_reference={
                     "seed": config.seed,
                     "ideal_rpm": round(ideal_rpm, 4),

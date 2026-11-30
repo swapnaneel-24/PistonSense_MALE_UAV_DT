@@ -19,6 +19,7 @@ class SessionCandidate:
     lineage_id: str
     report: SessionIntegrityReport
     measurements: tuple[CanonicalMeasurement, ...] = ()
+    development_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,39 @@ class CausalWindow:
     non_valid_count_by_signal: dict[str, int]
 
 
+def validate_candidate_identities(candidates: Sequence[SessionCandidate]) -> None:
+    """Validate session/lineage consistency across candidates and embedded measurements."""
+    session_to_lineages: dict[str, set[str]] = {}
+    for cand in candidates:
+        if not cand.session_id or not cand.session_id.strip():
+            raise ValueError("Candidate session_id must be non-empty")
+        if not cand.lineage_id or not cand.lineage_id.strip():
+            raise ValueError(f"Candidate '{cand.session_id}' missing non-empty lineage_id")
+        if cand.report.session_id != cand.session_id:
+            raise ValueError(
+                f"Candidate session_id '{cand.session_id}' does not match report session_id '{cand.report.session_id}'"
+            )
+        session_to_lineages.setdefault(cand.session_id, set()).add(cand.lineage_id)
+        if len(session_to_lineages[cand.session_id]) > 1:
+            raise ValueError(
+                f"Conflicting lineage_id values for session '{cand.session_id}': "
+                f"{sorted(session_to_lineages[cand.session_id])}"
+            )
+        for m in cand.measurements:
+            if m.session_id != cand.session_id:
+                raise ValueError(
+                    f"Measurement session_id '{m.session_id}' does not match candidate '{cand.session_id}'"
+                )
+
+
+def _is_development_fixture(cand: SessionCandidate) -> bool:
+    if cand.development_only:
+        return True
+    if "FIXTURE" in cand.report.provenance_category.upper():
+        return True
+    return False
+
+
 def select_eligible_sessions(
     candidates: Iterable[SessionCandidate],
     *,
@@ -53,22 +87,28 @@ def select_eligible_sessions(
 
     Returns (eligible_candidates, rejected_with_reasons).
     """
+    cand_list = list(candidates)
+    validate_candidate_identities(cand_list)
+
     eligible: list[SessionCandidate] = []
     rejected: list[tuple[str, list[str]]] = []
 
-    for cand in candidates:
+    for cand in cand_list:
         reasons: list[str] = []
         if task not in cand.report.task_eligibility:
             reasons.append(f"unknown_task_profile:{task}")
         elif not cand.report.task_eligibility[task]:
-            reasons.extend(cand.report.rejection_reasons.get(task, ["ineligible_for_task"]))
+            explicit_reasons = cand.report.rejection_reasons.get(task)
+            if explicit_reasons:
+                reasons.extend(explicit_reasons)
+            else:
+                reasons.append("ineligible_for_task")
 
         if not cand.report.observational_only:
             reasons.append("not_observational_only")
 
-        is_fixture = "SYNTHETIC" in cand.report.provenance_category.upper()
-        if is_fixture and not allow_synthetic_fixtures:
-            reasons.append("synthetic_fixture_excluded_from_dataset")
+        if _is_development_fixture(cand) and not allow_synthetic_fixtures:
+            reasons.append("development_fixture_excluded_from_dataset")
 
         if reasons:
             rejected.append((cand.session_id, reasons))
@@ -95,6 +135,8 @@ def partition_sessions_by_lineage(
     if not (0.0 < train_ratio < 1.0) or not (0.0 <= val_ratio < 1.0) or (train_ratio + val_ratio >= 1.0):
         raise ValueError("Invalid split ratios: require 0 < train_ratio, 0 <= val_ratio, and train_ratio + val_ratio < 1.0")
 
+    validate_candidate_identities(candidates)
+
     grouped: dict[str, list[SessionCandidate]] = {}
     for cand in sorted(candidates, key=lambda c: (c.lineage_id, c.session_id)):
         grouped.setdefault(cand.lineage_id, []).append(cand)
@@ -116,7 +158,20 @@ def partition_sessions_by_lineage(
     return DatasetPartition(train=train, validation=validation, test=test)
 
 
-def _obs_time_s(m: CanonicalMeasurement) -> float | None:
+def _obs_time_s(
+    m: CanonicalMeasurement,
+    *,
+    clock_domain: str | None = None,
+) -> float | None:
+    if clock_domain == "mono_elapsed_s":
+        if m.timestamps.mono_elapsed_s is not None and math.isfinite(m.timestamps.mono_elapsed_s):
+            return m.timestamps.mono_elapsed_s
+        return None
+    if clock_domain == "source_time_s":
+        if m.timestamps.source_time_s is not None and math.isfinite(m.timestamps.source_time_s):
+            return m.timestamps.source_time_s
+        return None
+
     if m.timestamps.source_time_s is not None and math.isfinite(m.timestamps.source_time_s):
         return m.timestamps.source_time_s
     if m.timestamps.mono_elapsed_s is not None and math.isfinite(m.timestamps.mono_elapsed_s):
@@ -132,8 +187,16 @@ def build_causal_windows(
     step_s: float,
     start_time_s: float | None = None,
     end_time_s: float | None = None,
+    clock_domain: str | None = None,
+    continuity_segment_id: str | None = None,
 ) -> list[CausalWindow]:
-    """Build causal sliding windows [w_start, w_end] preserving non-VALID items as None (no zero-fill)."""
+    """Build causal sliding windows [w_start, w_end] preserving non-VALID items as None (no zero-fill).
+
+    Enforces session match, optional continuity segment match, and availability-time causality
+    (observations with available_time_s > window end are excluded from that window).
+    """
+    if not session_id or not session_id.strip():
+        raise ValueError("session_id must be non-empty")
     if window_duration_s <= 0.0 or not math.isfinite(window_duration_s):
         raise ValueError("window_duration_s must be positive and finite")
     if step_s <= 0.0 or not math.isfinite(step_s):
@@ -141,7 +204,12 @@ def build_causal_windows(
 
     timed_items: list[tuple[float, CanonicalMeasurement]] = []
     for m in measurements:
-        t = _obs_time_s(m)
+        if m.session_id != session_id:
+            raise ValueError(f"Measurement session_id '{m.session_id}' does not match '{session_id}'")
+        if continuity_segment_id is not None and m.timestamps.continuity_segment_id is not None:
+            if m.timestamps.continuity_segment_id != continuity_segment_id:
+                continue
+        t = _obs_time_s(m, clock_domain=clock_domain)
         if t is not None:
             timed_items.append((t, m))
 
@@ -160,8 +228,16 @@ def build_causal_windows(
 
     while cur_end <= max_t + 1e-12:
         w_start = cur_end - window_duration_s
-        in_win = tuple(m for t, m in timed_items if (w_start - 1e-12) <= t <= (cur_end + 1e-12))
+        in_win_list: list[CanonicalMeasurement] = []
+        for t, m in timed_items:
+            if not ((w_start - 1e-12) <= t <= (cur_end + 1e-12)):
+                continue
+            avail_t = m.timestamps.available_time_s
+            if avail_t is not None and avail_t > (cur_end + 1e-12):
+                continue
+            in_win_list.append(m)
 
+        in_win = tuple(in_win_list)
         valid_counts: dict[str, int] = {}
         non_valid_counts: dict[str, int] = {}
         for m in in_win:
