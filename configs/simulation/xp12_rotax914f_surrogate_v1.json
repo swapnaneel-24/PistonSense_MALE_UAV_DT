@@ -1,0 +1,100 @@
+{
+  "schema_version": "pistonsense.simulation_config.v1",
+  "configuration_id": "xp12_rotax914f_surrogate_v1",
+  "revision": "1.0.0",
+  "recorded_date": "2026-11-30",
+  "aircraft_label": "MQ-1_Predator_AvengerMod_v2",
+  "engine_configuration_note": "Rotax_914F_115hp",
+  "base_airframe_origin": "Freeware General Atomics Predator C Avenger .acf converted in X-Plane 12 Plane Maker",
+  "governance": {
+    "observational_only": true,
+    "physical_engine_validated": false,
+    "evidence_level": "EXPERIMENTAL_SIMULATOR_SURROGATE",
+    "claim_boundary": "Owner-reported simulator parameters only; does not establish Rotax 914F physical fidelity, dynamic wastegate/TCU equivalence, or validated thermal dynamics."
+  },
+  "owner_reported_parameters": {
+    "engine_and_turbocharger": {
+      "engine_type": "single_4_cylinder_carbureted_reciprocating",
+      "max_takeoff_power_hp": 115.0,
+      "max_continuous_power_hp": 100.0,
+      "rpm_top_of_green": 5500,
+      "rpm_redline": 5800,
+      "rpm_min_governor": 1400,
+      "rpm_min_running": 1200,
+      "critical_altitude_ft": 16000,
+      "max_manifold_pressure_inhg": 39.5,
+      "continuous_manifold_pressure_green_inhg": [15.0, 35.5]
+    },
+    "tcu_mixture_and_fuel": {
+      "automatic_mixture_compensation": true,
+      "single_lever_power_rpm_coordination": true,
+      "max_prop_rpm": 2387,
+      "wot_prop_rpm": 2263,
+      "idle_prop_rpm": 576,
+      "sfc_best_power_lb_hp_hr": [0.50, 0.52],
+      "sfc_best_economy_lb_hp_hr": [0.45, 0.47]
+    },
+    "gearbox_and_propeller": {
+      "reduction_ratio_crank_to_prop": 2.43,
+      "propeller_type": "rear_mounted_2_blade_constant_speed_pusher",
+      "blade_count": 2,
+      "propeller_radius_ft": 3.10,
+      "root_chord_in": 7.0,
+      "tip_chord_in": 3.5,
+      "fine_pitch_deg": 10.0,
+      "coarse_pitch_deg": 45.0,
+      "design_prop_rpm": 2260,
+      "design_tas_kt": 85.0
+    },
+    "thermal_and_fluid_limits": {
+      "radiator_area_sq_ft": 0.35,
+      "radiator_placement": "propwash_liquid_oil",
+      "cht_steady_state_deg_f": 240.0,
+      "cht_green_range_deg_f": [140.0, 250.0],
+      "cht_redline_deg_f": 275.0,
+      "egt_steady_state_deg_f": 1450.0,
+      "oil_temp_green_range_deg_f": [120.0, 230.0],
+      "oil_temp_redline_deg_f": 265.0,
+      "oil_pressure_nominal_psi": 50.0,
+      "oil_pressure_green_range_psi": [22.0, 73.0],
+      "oil_pressure_redline_range_psi": [12.0, 100.0],
+      "fuel_pressure_nominal_psi": 6.0,
+      "fuel_pressure_green_range_psi": [3.0, 7.5]
+    },
+    "airframe_mass_and_aerodynamics": {
+      "empty_weight_lb": 1130.0,
+      "fuel_capacity_lb": 665.0,
+      "mtow_lb": 2250.0,
+      "total_wingspan_ft": 48.7,
+      "inner_wing_semi_length_ft": 8.0,
+      "outer_wing_semi_length_ft": 16.35,
+      "wing_sweep_deg": 4.0,
+      "inner_wing_incidence_deg": 2.0,
+      "outer_wing_incidence_deg": 1.0,
+      "fuselage_cd": 0.025
+    }
+  },
+  "telemetry_interface": {
+    "endpoint": "127.0.0.1:8086",
+    "verified_dataref_candidates": [
+      "sim/time/total_running_time_sec",
+      "sim/cockpit2/engine/indicators/engine_speed_rpm",
+      "sim/flightmodel2/engines/engine_rotation_speed_rad_sec",
+      "sim/cockpit2/engine/indicators/MPR_in_hg",
+      "sim/cockpit2/engine/indicators/CHT_deg_C",
+      "sim/cockpit2/engine/indicators/EGT_deg_C",
+      "sim/cockpit2/engine/indicators/oil_temperature_deg_C",
+      "sim/cockpit2/engine/indicators/oil_pressure_psi",
+      "sim/cockpit2/engine/indicators/fuel_flow_kg_sec",
+      "sim/cockpit2/temperature/outside_air_temp_degc",
+      "sim/flightmodel/position/true_airspeed",
+      "sim/cockpit2/gauges/indicators/airspeed_kts_pilot",
+      "sim/weather/aircraft/barometer_current_pas"
+    ],
+    "known_caveats": [
+      "Array DataRefs expose 16 elements (slot 0 read); shaft reference of cockpit RPM vs reduction gearbox must be verified during unpaused throttle runs.",
+      "sim/weather/aircraft/barometer_current_pas requires semantic verification before treating as local static atmospheric pressure.",
+      "External 3D .obj meshes remain from base Predator C model; physics and 2-D gauges reflect modified Plane Maker configuration."
+    ]
+  }
+}

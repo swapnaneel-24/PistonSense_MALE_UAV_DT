@@ -90,3 +90,11 @@ Order tracking reduces speed-related smearing; phase wrapping does not correct d
 Bibliographic identities and selected landing pages were checked, not full-text scientific applicability. The original [cite: 1] and [cite: 2] markers remain historical placeholders with unresolved source mapping. Exact manual revisions and official SIH requirements remain pending.
 
 The approved master framework was generated in the project conversation; this entry does not imply that it has been committed to the repository. Next steps remain requirements audit, configuration and measurement verification, and the approved integration milestone. No models, datasets, benchmarks or end-to-end tests are claimed complete.
+
+---
+
+### 2026-11-30 — Simulation Surrogate Configuration Reconciliation (`xp12_rotax914f_surrogate_v1`)
+
+* **Action:** Documented and versioned the Plane Maker-modified X-Plane 12 aircraft configuration (`MQ-1_Predator_AvengerMod_v2` / `Rotax_914F_115hp`) in `configs/simulation/xp12_rotax914f_surrogate_v1.json`, `docs/simulation/xp12_rotax914f_surrogate_v1.md`, and `docs/decisions/ADR-001-simulation-reference-configuration.md`.
+* **Evidence & Provenance Status:** Owner-reported simulator configuration (`observational_only = true`, `physical_engine_validated = false`). No physical Rotax 914F fidelity, dynamic wastegate/TCU equivalence, or validated thermal heat-transfer model is claimed.
+* **Diagnostic Capture Note:** Session `xp12_20261130T064218Z` (`91` rows, verified SHA-256 artifacts) confirmed all 13 candidate DataRefs resolve under the modified `.acf`, and verified that pausing X-Plane (`P`) triggers `SUSTAINED_STALL` detection and rejects training eligibility in `assess_session_integrity`. Historical sessions remain unmodified.
