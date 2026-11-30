@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 from enum import Enum
+import math
 from typing import Any
 
 CONTRACT_VERSION = "0.2.0-draft"
@@ -51,12 +51,18 @@ CANONICAL_UNITS_BY_SIGNAL: dict[str, str] = {
     "air_density_kg_m3": "kg/m^3",
     "altitude_m": "m",
     "density_altitude_m": "m",
+    "true_airspeed_m_s": "m/s",
+    "indicated_airspeed_m_s": "m/s",
     "airspeed_m_s": "m/s",
     "angle_rad": "rad",
     "angular_velocity_rad_s": "rad/s",
     "vibration_accel_m_s2": "m/s^2",
     "vibration_accel_arb": "arbitrary",
 }
+
+
+def _is_strict_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
 
 @dataclass(frozen=True)
@@ -71,8 +77,8 @@ class TimestampBundle:
     def __post_init__(self) -> None:
         for field_name in ("source_time_s", "mono_elapsed_s", "staleness_s"):
             val = getattr(self, field_name)
-            if val is not None and (isinstance(val, bool) or not math.isfinite(float(val))):
-                raise ValueError(f"{field_name} must be a finite float or None, got {val!r}")
+            if val is not None and not _is_strict_finite_number(val):
+                raise ValueError(f"{field_name} must be a finite int/float or None, got {val!r}")
         if self.staleness_s is not None and float(self.staleness_s) < 0.0:
             raise ValueError(f"staleness_s cannot be negative, got {self.staleness_s}")
 
@@ -95,14 +101,17 @@ class CanonicalMeasurement:
     extra: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
-        if not self.signal_id or not self.signal_id.strip():
+        if not isinstance(self.signal_id, str) or not self.signal_id.strip():
             raise ValueError("signal_id must be a non-empty string")
-        if not self.unit or not self.unit.strip():
+        if not isinstance(self.unit, str) or not self.unit.strip():
             raise ValueError("unit must be a non-empty string")
-        if not self.source_id or not self.source_id.strip():
+        if not isinstance(self.source_id, str) or not self.source_id.strip():
             raise ValueError("source_id must be a non-empty string")
-        if not self.session_id or not self.session_id.strip():
+        if not isinstance(self.session_id, str) or not self.session_id.strip():
             raise ValueError("session_id must be a non-empty string")
+
+        if self.extra is not None:
+            object.__setattr__(self, "extra", dict(self.extra))
 
         expected_unit = CANONICAL_UNITS_BY_SIGNAL.get(self.signal_id)
         if expected_unit is not None and self.unit != expected_unit:
@@ -117,7 +126,7 @@ class CanonicalMeasurement:
                     f"Measurement with quality={self.quality.value} must have value=None, got {self.value!r}"
                 )
         else:
-            if self.value is None or isinstance(self.value, bool) or not math.isfinite(float(self.value)):
+            if not _is_strict_finite_number(self.value):
                 raise ValueError(
                     f"VALID measurement for '{self.signal_id}' requires a finite numeric value, got {self.value!r}"
                 )
@@ -140,19 +149,19 @@ class WaveformBlockContract:
     contract_version: str = CONTRACT_VERSION
 
     def __post_init__(self) -> None:
-        if not self.channel_id or not self.channel_id.strip():
+        if not isinstance(self.channel_id, str) or not self.channel_id.strip():
             raise ValueError("channel_id must be a non-empty string")
-        if self.sample_rate_hz <= 0.0 or not math.isfinite(self.sample_rate_hz):
+        if not _is_strict_finite_number(self.sample_rate_hz) or float(self.sample_rate_hz) <= 0.0:
             raise ValueError(f"sample_rate_hz must be positive and finite, got {self.sample_rate_hz!r}")
-        if not math.isfinite(self.start_source_time_s):
+        if not _is_strict_finite_number(self.start_source_time_s):
             raise ValueError(f"start_source_time_s must be finite, got {self.start_source_time_s!r}")
 
         if self.quality == QualityStatus.VALID:
             if len(self.samples) == 0:
                 raise ValueError("VALID WaveformBlockContract cannot be empty")
             for idx, s in enumerate(self.samples):
-                if isinstance(s, bool) or not math.isfinite(float(s)):
-                    raise ValueError(f"Non-finite sample at index {idx} in VALID waveform block")
+                if not _is_strict_finite_number(s):
+                    raise ValueError(f"Non-finite or non-numeric sample at index {idx} in VALID waveform block")
         else:
             if len(self.samples) > 0:
                 raise ValueError(
