@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 from typing import Sequence
 
@@ -14,48 +16,110 @@ from pistonsense.edge import EdgeAdvisoryConfig
 from pistonsense.pipeline.session_audit import SessionAuditBundle, run_offline_session_audit
 
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
 
 
 def _validate_positive_finite(name: str, val: float) -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) <= 0.0:
+    if (
+        isinstance(val, bool)
+        or not isinstance(val, (int, float))
+        or not math.isfinite(float(val))
+        or float(val) <= 0.0
+    ):
         raise ValueError(f"{name} must be a positive finite number, got {val!r}")
     return float(val)
 
 
 def _validate_safe_session_id(session_id: str) -> str:
-    if not isinstance(session_id, str) or session_id in {".", ".."} or not _SAFE_SESSION_ID_RE.match(session_id):
+    if not isinstance(session_id, str) or not session_id:
         raise ValueError(f"Unsafe or invalid session_id for output directory: {session_id!r}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in session_id):
+        raise ValueError(f"Control characters not permitted in session_id: {session_id!r}")
+    if "/" in session_id or "\\" in session_id or session_id in {".", ".."} or session_id.endswith("."):
+        raise ValueError(f"Unsafe path component in session_id: {session_id!r}")
+    if not _SAFE_SESSION_ID_RE.fullmatch(session_id):
+        raise ValueError(f"Unsafe or invalid session_id for output directory: {session_id!r}")
+    stem = session_id.split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        raise ValueError(f"Windows reserved device name not permitted as session_id: {session_id!r}")
     return session_id
 
 
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        st = os.lstat(path)
+        reparse_attr = getattr(stat_mod := __import__("stat"), "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        return bool(getattr(st, "st_file_attributes", 0) & reparse_attr)
+    except OSError:
+        return False
+
+
 def _is_same_or_descendant(candidate: Path, ancestor: Path) -> bool:
-    cand_r = candidate.resolve()
-    anc_r = ancestor.resolve()
+    cand_r = candidate.resolve(strict=False)
+    anc_r = ancestor.resolve(strict=False)
     return cand_r == anc_r or anc_r in cand_r.parents
+
+
+def _validate_destination_file(
+    dest_file: Path,
+    *,
+    resolved_inputs: Sequence[Path],
+    overwrite: bool,
+) -> None:
+    if _is_reparse_or_symlink(dest_file):
+        raise ValueError(f"Refusing symlink or reparse-point output destination: {dest_file}")
+    resolved_dest = dest_file.resolve(strict=False)
+    for inp in resolved_inputs:
+        if _is_same_or_descendant(resolved_dest, inp):
+            raise ValueError(f"Output destination '{resolved_dest}' aliases input session '{inp}'")
+    if dest_file.exists() and not overwrite:
+        raise FileExistsError(f"Refusing to overwrite existing output file '{dest_file}' without --overwrite")
 
 
 def _validate_output_paths(
     *,
     out_dir: Path,
-    session_dirs: Sequence[Path],
+    all_input_dirs: Sequence[Path],
     session_ids: Sequence[str],
     overwrite: bool,
 ) -> dict[str, Path]:
+    if _is_reparse_or_symlink(out_dir):
+        raise ValueError(f"Refusing symlink or reparse-point --out-dir: {out_dir}")
     if out_dir.exists() and not out_dir.is_dir():
         raise ValueError(f"--out-dir exists and is not a directory: {out_dir}")
 
-    resolved_inputs = [s.resolve() for s in session_dirs]
-    if out_dir.exists():
-        for inp in resolved_inputs:
-            if _is_same_or_descendant(out_dir, inp):
-                raise ValueError(f"--out-dir '{out_dir}' cannot be equal to or inside input session '{inp}'")
+    resolved_inputs = [s.resolve(strict=False) for s in all_input_dirs]
+    for inp in resolved_inputs:
+        if _is_same_or_descendant(out_dir, inp):
+            raise ValueError(f"--out-dir '{out_dir}' cannot be equal to or inside input session '{inp}'")
 
     per_session_targets: dict[str, Path] = {}
-    out_root_resolved = out_dir.resolve()
+    out_root_resolved = out_dir.resolve(strict=False)
+    seen_ids_lower: set[str] = set()
+    seen_targets_lower: set[str] = set()
 
     for sid in session_ids:
         safe_sid = _validate_safe_session_id(sid)
-        target_dir = (out_dir / safe_sid).resolve()
+        sid_key = safe_sid.lower()
+        if sid_key in seen_ids_lower:
+            raise ValueError(f"Duplicate or case-colliding session_id in batch: {safe_sid!r}")
+        seen_ids_lower.add(sid_key)
+
+        candidate_dir = out_dir / safe_sid
+        if _is_reparse_or_symlink(candidate_dir):
+            raise ValueError(f"Refusing symlink or reparse-point session output dir: {candidate_dir}")
+        target_dir = candidate_dir.resolve(strict=False)
         if target_dir == out_root_resolved or out_root_resolved not in target_dir.parents:
             raise ValueError(f"Resolved output path '{target_dir}' escapes --out-dir '{out_root_resolved}'")
         for inp in resolved_inputs:
@@ -63,15 +127,37 @@ def _validate_output_paths(
                 raise ValueError(
                     f"Per-session output path '{target_dir}' cannot be equal to or inside input session '{inp}'"
                 )
-        if not overwrite:
-            for fname in ("gcs_digest.md", "gcs_digest.json"):
-                if (target_dir / fname).exists():
-                    raise FileExistsError(
-                        f"Refusing to overwrite existing output file '{target_dir / fname}' without --overwrite"
-                    )
+
+        target_key = str(target_dir).lower()
+        if target_key in seen_targets_lower:
+            raise ValueError(f"Duplicate or case-colliding output destination: {target_dir}")
+        seen_targets_lower.add(target_key)
+
+        for fname in ("gcs_digest.md", "gcs_digest.json"):
+            _validate_destination_file(target_dir / fname, resolved_inputs=resolved_inputs, overwrite=overwrite)
+
         per_session_targets[sid] = target_dir
 
     return per_session_targets
+
+
+def _atomic_write_text(dest_path: Path, content: str) -> None:
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".part", dir=str(dest_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, dest_path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _bundle_to_dict(bundle: SessionAuditBundle) -> dict[str, object]:
@@ -130,7 +216,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--out-dir",
         type=Path,
         default=None,
-        help="Optional output directory to write per-session digest.md and digest.json files",
+        help="Optional output directory to write per-session gcs_digest.md and gcs_digest.json files",
     )
     parser.add_argument(
         "--overwrite",
@@ -171,30 +257,39 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Session audit error: {err_msg}", file=sys.stderr)
             errors.append({"session_dir": str(sdir), "error": str(exc)})
 
-    if args.out_dir is not None and staged_bundles:
+    if args.out_dir is not None:
         try:
             target_map = _validate_output_paths(
                 out_dir=args.out_dir,
-                session_dirs=[sd for sd, _ in staged_bundles],
+                all_input_dirs=list(args.session_dirs),
                 session_ids=[b.gcs_digest.session_id for _, b in staged_bundles],
                 overwrite=args.overwrite,
             )
-            args.out_dir.mkdir(parents=True, exist_ok=True)
+            serialized_items: list[tuple[Path, str, str, dict[str, object]]] = []
             for _, bundle in staged_bundles:
                 sid = bundle.gcs_digest.session_id
                 per_dir = target_map[sid]
-                per_dir.mkdir(parents=True, exist_ok=True)
                 summary_obj = _bundle_to_dict(bundle)
-                (per_dir / "gcs_digest.md").write_text(bundle.markdown_report, encoding="utf-8")
-                (per_dir / "gcs_digest.json").write_text(
-                    json.dumps(summary_obj, indent=2, allow_nan=False) + "\n",
-                    encoding="utf-8",
-                )
-                results.append(summary_obj)
+                json_text = json.dumps(summary_obj, indent=2, allow_nan=False) + "\n"
+                serialized_items.append((per_dir, bundle.markdown_report, json_text, summary_obj))
+
+            if serialized_items:
+                args.out_dir.mkdir(parents=True, exist_ok=True)
+                for per_dir, md_text, json_text, summary_obj in serialized_items:
+                    _atomic_write_text(per_dir / "gcs_digest.md", md_text)
+                    _atomic_write_text(per_dir / "gcs_digest.json", json_text)
+                    results.append(summary_obj)
         except Exception as exc:
             print(f"Output path error: {exc}", file=sys.stderr)
             print(
-                json.dumps({"sessions": [], "errors": errors + [{"session_dir": str(args.out_dir), "error": str(exc)}]}, indent=2, allow_nan=False),
+                json.dumps(
+                    {
+                        "sessions": results,
+                        "errors": errors + [{"session_dir": str(args.out_dir), "error": str(exc)}],
+                    },
+                    indent=2,
+                    allow_nan=False,
+                ),
                 file=sys.stdout,
             )
             return 2
