@@ -174,6 +174,29 @@ def _bundle_to_dict(bundle: SessionAuditBundle) -> dict[str, object]:
         "total_non_valid_residuals": bundle.gcs_digest.total_non_valid_residuals,
         "peak_abs_residual_deg_c": bundle.gcs_digest.peak_abs_residual_deg_c,
         "peak_crest_factor": bundle.gcs_digest.peak_crest_factor,
+        "state_counts": dict(bundle.gcs_digest.state_counts),
+        "data_quality_counts": dict(bundle.gcs_digest.data_quality_counts),
+        "advisory_evidence_counts": dict(bundle.gcs_digest.advisory_evidence_counts),
+        "applicability_counts": dict(bundle.gcs_digest.applicability_counts),
+        "mechanical_status_counts": dict(bundle.gcs_digest.mechanical_status_counts),
+        "window_statuses": [dict(w) for w in bundle.gcs_digest.window_statuses],
+        "integrity_event_counts": dict(bundle.gcs_digest.integrity_event_counts),
+        "rejection_reasons": {k: list(v) for k, v in bundle.gcs_digest.rejection_reasons.items()},
+        "sequence_issues": list(bundle.gcs_digest.sequence_issues),
+        "coverage": (
+            {
+                "input_frame_count": bundle.coverage.input_frame_count,
+                "evaluated_frame_count": bundle.coverage.evaluated_frame_count,
+                "valid_residual_count": bundle.coverage.valid_residual_count,
+                "non_valid_residual_count": bundle.coverage.non_valid_residual_count,
+                "skipped_frame_count": bundle.coverage.skipped_frame_count,
+                "skipped_frame_reasons": dict(bundle.coverage.skipped_frame_reasons),
+                "evaluated_valid_fraction": bundle.coverage.evaluated_valid_fraction,
+                "audit_coverage": bundle.coverage.audit_coverage,
+            }
+            if bundle.coverage is not None
+            else None
+        ),
         "advisory_notes": list(bundle.gcs_digest.advisory_notes),
     }
 

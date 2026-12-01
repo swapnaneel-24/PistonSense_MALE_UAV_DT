@@ -233,7 +233,12 @@ def build_causal_windows(
             if not ((w_start - 1e-12) <= t <= (cur_end + 1e-12)):
                 continue
             avail_t = m.timestamps.available_time_s
-            if avail_t is not None and avail_t > (cur_end + 1e-12):
+            avail_dom = m.timestamps.availability_clock_domain
+            if (
+                avail_t is not None
+                and avail_dom in (None, "source_time_s", "emulated_source_time")
+                and avail_t > (cur_end + 1e-12)
+            ):
                 continue
             in_win_list.append(m)
 

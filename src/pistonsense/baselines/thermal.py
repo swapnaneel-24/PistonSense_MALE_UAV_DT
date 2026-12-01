@@ -201,13 +201,17 @@ def evaluate_causal_thermal_baseline(
             raise ValueError(
                 f"prior_cht_obs timestamp {t_prior!r} must be strictly less than target time_s={target_t}"
             )
-        if decision_time_s is not None and p_obs.timestamps.available_time_s is not None:
-            avail_prior = float(p_obs.timestamps.available_time_s)
-            eff_avail_dom = availability_clock_domain or p_obs.timestamps.availability_clock_domain
-            if eff_domain == "source_time_s" and eff_avail_dom == "mono_elapsed_s":
-                raise ValueError("cross_domain_availability_comparison_blocked on prior_cht_obs")
-            if avail_prior > float(decision_time_s):
-                continue
+            if decision_time_s is not None and p_obs.timestamps.available_time_s is not None:
+                avail_prior = float(p_obs.timestamps.available_time_s)
+                if not math.isfinite(avail_prior):
+                    raise ValueError("non_finite_available_time_s on prior_cht_obs")
+                req_avail_dom = availability_clock_domain if availability_clock_domain is not None else eff_domain
+                ts_avail_dom = p_obs.timestamps.availability_clock_domain
+                if availability_clock_domain is not None and ts_avail_dom is not None and ts_avail_dom != availability_clock_domain:
+                    raise ValueError("availability_clock_domain_mismatch on prior_cht_obs")
+                comp_dom = ts_avail_dom if ts_avail_dom is not None else req_avail_dom
+                if comp_dom == req_avail_dom and avail_prior > float(decision_time_s):
+                    continue
         if p_obs.quality == QualityStatus.VALID and p_obs.value is not None and math.isfinite(float(p_obs.value)):
             valid_prior_vals.append(float(p_obs.value))
 

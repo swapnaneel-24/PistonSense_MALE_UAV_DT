@@ -158,7 +158,7 @@ def run_offline_session_audit(
     segment_points: list[ThermalBaselinePoint] = []
     edge_summaries: list[EdgeHealthSummary] = []
     last_src_t: float | None = None
-    last_mono_t: float | None = None
+    last_valid_mono_t: float | None = None
     active_segment_id: str | None = None
 
     input_frame_count = 0
@@ -196,7 +196,15 @@ def run_offline_session_audit(
             existing = frame_by_sig.get(m.signal_id)
             if existing is None:
                 frame_by_sig[m.signal_id] = m
-            elif existing.value != m.value or existing.quality != m.quality:
+            elif (
+                existing.value != m.value
+                or existing.quality != m.quality
+                or existing.engine_id != m.engine_id
+                or existing.source_id != m.source_id
+                or existing.shaft_reference != m.shaft_reference
+                or existing.provenance != m.provenance
+                or existing.timestamps != m.timestamps
+            ):
                 ambiguous_sigs.add(m.signal_id)
             src_t = _source_obs_time(m)
             if src_t is not None and frame_src_t is None:
@@ -207,18 +215,19 @@ def run_offline_session_audit(
             history_by_signal.clear()
             prior_cht_history.clear()
             last_src_t = None
-            last_mono_t = None
+            last_valid_mono_t = None
             active_segment_id = None
             reason = frame.clock_event.value.lower() if frame.clock_event in _DISCONTINUITY_EVENTS else "missing_source_time"
             _record_skip(reason)
             continue
 
-        if frame.mono_elapsed_s is not None and last_mono_t is not None and frame.mono_elapsed_s < last_mono_t:
+        if frame.mono_elapsed_s is not None and last_valid_mono_t is not None and frame.mono_elapsed_s < last_valid_mono_t:
             _flush_segment()
             history_by_signal.clear()
             prior_cht_history.clear()
             last_src_t = None
-            last_mono_t = frame.mono_elapsed_s
+            if frame.mono_elapsed_s is not None:
+                last_valid_mono_t = frame.mono_elapsed_s
             active_segment_id = None
             _record_skip("reversed_mono_clock")
             continue
@@ -228,7 +237,8 @@ def run_offline_session_audit(
             history_by_signal.clear()
             prior_cht_history.clear()
             last_src_t = None
-            last_mono_t = frame.mono_elapsed_s
+            if frame.mono_elapsed_s is not None:
+                last_valid_mono_t = frame.mono_elapsed_s
             active_segment_id = None
             _record_skip("non_monotonic_source_time")
             continue
@@ -276,6 +286,9 @@ def run_offline_session_audit(
             session_id=report.session_id,
             prior_cht_obs=bounded_prior_cht,
             clock_domain="source_time_s",
+            decision_time_s=frame.mono_elapsed_s,
+            availability_clock_domain="mono_elapsed_s" if frame.mono_elapsed_s is not None else None,
+            continuity_segment_id=frame.continuity_segment_id,
         )
         segment_points.append(pt)
         evaluated_frame_count += 1
@@ -301,7 +314,8 @@ def run_offline_session_audit(
                 q.append(meas)
 
         last_src_t = frame_src_t
-        last_mono_t = frame.mono_elapsed_s
+        if frame.mono_elapsed_s is not None:
+            last_valid_mono_t = frame.mono_elapsed_s
 
     _flush_segment()
     if not edge_summaries:

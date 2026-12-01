@@ -624,26 +624,31 @@ class SessionReplayEngine:
     def frames(self) -> Iterator[ReplayFrame]:
         prev_sim_time: float | None = None
         repeat_start_mono: float | None = None
+        was_stalled = False
+        segment_idx = 0
 
         for idx, row in enumerate(self._rows):
+            prior_src_t = prev_sim_time
             meas, next_sim = map_telemetry_row_to_measurements(
                 row,
                 session_id=self.session_id,
                 source_id=self.source_id,
                 provenance=self.provenance,
                 configuration_id=self.configuration_id,
-                prev_sim_time_s=prev_sim_time,
+                prev_sim_time_s=prior_src_t,
             )
 
+            src_now = _parse_float(row.get("sim_time_raw"))
+            if src_now is None:
+                src_now = _parse_float(row.get("sim_time_total_sec__val"))
+            mono_now = _parse_float(row.get("mono_elapsed_s"))
+
             mark_stale_now = False
+            causal_stalled_now = False
             if self.replay_mode == "offline_cleaned":
                 mark_stale_now = idx in self._retrospective_stalled_indices
             elif self.replay_mode == "causal":
-                src_now = _parse_float(row.get("sim_time_raw"))
-                if src_now is None:
-                    src_now = _parse_float(row.get("sim_time_total_sec__val"))
-                mono_now = _parse_float(row.get("mono_elapsed_s"))
-                if src_now is not None and prev_sim_time is not None and src_now == prev_sim_time:
+                if src_now is not None and prior_src_t is not None and src_now == prior_src_t:
                     if repeat_start_mono is None:
                         repeat_start_mono = mono_now
                     if (
@@ -652,6 +657,7 @@ class SessionReplayEngine:
                         and (mono_now - repeat_start_mono) >= self.stall_threshold_s
                     ):
                         mark_stale_now = True
+                        causal_stalled_now = True
                 else:
                     repeat_start_mono = None
 
@@ -680,9 +686,8 @@ class SessionReplayEngine:
                         adjusted.append(m)
                 meas = adjusted
 
-            prev_sim_time = next_sim
             frame_src_t: float | None = None
-            frame_mono_t: float | None = None
+            frame_mono_t: float | None = mono_now
             for m in meas:
                 if frame_src_t is None and m.timestamps.source_time_s is not None and math.isfinite(float(m.timestamps.source_time_s)):
                     frame_src_t = float(m.timestamps.source_time_s)
@@ -693,18 +698,26 @@ class SessionReplayEngine:
                 if frame_src_t is None:
                     ev_known = ClockEventType.MISSING_SOURCE_CLOCK
                     t_q = QualityStatus.MISSING
-                elif repeat_start_mono is not None and frame_mono_t is not None and (frame_mono_t - repeat_start_mono) >= self.stall_threshold_s:
+                    was_stalled = False
+                elif causal_stalled_now:
                     ev_known = ClockEventType.SUSTAINED_STALL
                     t_q = QualityStatus.STALE
-                elif prev_sim_time is not None and frame_src_t == prev_sim_time:
+                    was_stalled = True
+                elif prior_src_t is not None and frame_src_t == prior_src_t:
                     ev_known = ClockEventType.SINGLE_REPEAT
                     t_q = QualityStatus.VALID
-                elif prev_sim_time is not None and frame_src_t < prev_sim_time:
+                elif prior_src_t is not None and frame_src_t < prior_src_t:
                     ev_known = ClockEventType.CLOCK_RESET
                     t_q = QualityStatus.INVALID
-                elif prev_sim_time is not None and (frame_src_t - prev_sim_time) > self.jump_threshold_s:
+                    was_stalled = False
+                elif prior_src_t is not None and (frame_src_t - prior_src_t) > self.jump_threshold_s:
                     ev_known = ClockEventType.CLOCK_JUMP
                     t_q = QualityStatus.INVALID
+                    was_stalled = False
+                elif was_stalled:
+                    ev_known = ClockEventType.RECOVERY
+                    t_q = QualityStatus.VALID
+                    was_stalled = False
                 else:
                     ev_known = ClockEventType.NORMAL
                     t_q = QualityStatus.VALID
@@ -712,7 +725,16 @@ class SessionReplayEngine:
                 ev_known = ClockEventType.SUSTAINED_STALL if mark_stale_now else ClockEventType.NORMAL
                 t_q = QualityStatus.STALE if mark_stale_now else QualityStatus.VALID
 
-            seg_id = f"{self.session_id}:seg_{idx}"
+            if idx > 0 and ev_known in {
+                ClockEventType.SUSTAINED_STALL,
+                ClockEventType.CLOCK_RESET,
+                ClockEventType.CLOCK_JUMP,
+                ClockEventType.MISSING_SOURCE_CLOCK,
+                ClockEventType.RECOVERY,
+            }:
+                segment_idx += 1
+
+            seg_id = f"{self.session_id}:seg_{segment_idx}"
             yield ReplayFrame(
                 frame_index=idx,
                 raw_row=dict(row),
@@ -724,6 +746,10 @@ class SessionReplayEngine:
                 timing_quality=t_q,
             )
 
+            if next_sim is not None and math.isfinite(float(next_sim)):
+                prev_sim_time = float(next_sim)
+            elif frame_src_t is not None:
+                prev_sim_time = frame_src_t
 
 def build_pilot_freeze_fixture_session(target_dir: Path) -> Path:
     """Create a synthetic development session fixture reproducing the pilot clock-freeze pattern."""

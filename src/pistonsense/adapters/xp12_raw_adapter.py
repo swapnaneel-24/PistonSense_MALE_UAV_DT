@@ -96,11 +96,17 @@ def map_telemetry_row_to_measurements(
     if source_time_s is not None and prev_sim_time_s is not None and source_time_s == prev_sim_time_s:
         sim_clock_stalled = True
 
+    avail_domain = (
+        "mono_elapsed_s"
+        if mono_elapsed is not None
+        else ("source_time_s" if source_time_s is not None else None)
+    )
     ts = TimestampBundle(
         source_time_s=source_time_s,
         recv_utc_iso=recv_utc,
         mono_elapsed_s=mono_elapsed,
         clock_domain="xplane_source_and_host_mono",
+        availability_clock_domain=avail_domain,
         observed_time_s=source_time_s,
         available_time_s=mono_elapsed if mono_elapsed is not None else source_time_s,
     )

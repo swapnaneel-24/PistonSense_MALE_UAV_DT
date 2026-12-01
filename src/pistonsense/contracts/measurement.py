@@ -103,6 +103,7 @@ class TimestampBundle:
         for field_name in (
             "source_time_s",
             "mono_elapsed_s",
+            "utc_time_s",
             "staleness_s",
             "observed_time_s",
             "available_time_s",
@@ -112,7 +113,7 @@ class TimestampBundle:
                 raise ValueError(f"{field_name} must be a finite int/float or None, got {val!r}")
         if self.staleness_s is not None and float(self.staleness_s) < 0.0:
             raise ValueError(f"staleness_s cannot be negative, got {self.staleness_s}")
-        for str_field in ("clock_domain", "continuity_segment_id"):
+        for str_field in ("clock_domain", "availability_clock_domain", "continuity_segment_id"):
             sval = getattr(self, str_field)
             if sval is not None and (not isinstance(sval, str) or not sval.strip()):
                 raise ValueError(f"{str_field} must be a non-empty string or None, got {sval!r}")
@@ -186,15 +187,12 @@ def check_temporal_eligibility(
         if avail_t is not None:
             if not _is_finite_number(avail_t):
                 return False, QualityStatus.INVALID, "non_finite_available_time_s"
-            eff_avail_domain = availability_clock_domain or timestamps.availability_clock_domain
-            # Only compare availability against decision_time_s when availability is in the same domain
-            # (or no separate incompatible host availability domain is declared for a source-time target).
-            if observation_clock_domain == "source_time_s" and eff_avail_domain == "mono_elapsed_s":
-                return False, QualityStatus.INVALID, "cross_domain_availability_comparison_blocked"
-            if eff_avail_domain is not None and eff_avail_domain != observation_clock_domain:
-                if availability_clock_domain is None or eff_avail_domain != availability_clock_domain:
-                    return False, QualityStatus.INVALID, "availability_clock_domain_mismatch"
-            if float(avail_t) > float(decision_time_s):
+            req_avail_domain = availability_clock_domain if availability_clock_domain is not None else observation_clock_domain
+            ts_avail_domain = timestamps.availability_clock_domain
+            if availability_clock_domain is not None and ts_avail_domain is not None and ts_avail_domain != availability_clock_domain:
+                return False, QualityStatus.INVALID, "availability_clock_domain_mismatch"
+            comparable_domain = ts_avail_domain if ts_avail_domain is not None else req_avail_domain
+            if comparable_domain == req_avail_domain and float(avail_t) > float(decision_time_s):
                 return False, QualityStatus.MISSING, "observation_not_yet_available"
 
     return True, QualityStatus.VALID, "eligible"
