@@ -86,16 +86,18 @@ def normalize_enum_value(raw: Any, enum_cls: type[Enum], field_name: str) -> Enu
 
 @dataclass(frozen=True)
 class TimestampBundle:
-    """Explicit time references (source/sim time, host UTC, monotonic elapsed, domain/segment)."""
+    """Explicit observation and availability timestamps across clock domains."""
 
     source_time_s: float | None = None
     recv_utc_iso: str | None = None
     mono_elapsed_s: float | None = None
+    utc_time_s: float | None = None
     staleness_s: float | None = None
     clock_domain: str | None = None
-    continuity_segment_id: str | None = None
+    availability_clock_domain: str | None = None
     observed_time_s: float | None = None
     available_time_s: float | None = None
+    continuity_segment_id: str | None = None
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -115,6 +117,87 @@ class TimestampBundle:
             if sval is not None and (not isinstance(sval, str) or not sval.strip()):
                 raise ValueError(f"{str_field} must be a non-empty string or None, got {sval!r}")
 
+def _is_finite_number(val: object) -> bool:
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val))
+
+
+def select_domain_observation_time(
+    timestamps: TimestampBundle,
+    *,
+    clock_domain: str,
+) -> float | None:
+    """Select observation timestamp strictly within the requested clock domain (no cross-domain fallback)."""
+    if clock_domain == "source_time_s":
+        raw = timestamps.source_time_s if timestamps.source_time_s is not None else timestamps.observed_time_s
+        return float(raw) if _is_finite_number(raw) else None
+    if clock_domain == "mono_elapsed_s":
+        raw = timestamps.mono_elapsed_s
+        return float(raw) if _is_finite_number(raw) else None
+    raise ValueError(f"Unsupported or unspecified observation clock_domain: {clock_domain!r}")
+
+
+def check_temporal_eligibility(
+    *,
+    timestamps: TimestampBundle,
+    observation_clock_domain: str,
+    target_time_s: float,
+    max_age_s: float | None = None,
+    decision_time_s: float | None = None,
+    availability_clock_domain: str | None = None,
+    expected_continuity_segment_id: str | None = None,
+) -> tuple[bool, QualityStatus, str]:
+    """Evaluate causal observation time, freshness, continuity segment, and same-domain availability."""
+    if not _is_finite_number(target_time_s):
+        return False, QualityStatus.INVALID, "non_finite_target_time_s"
+    target_t = float(target_time_s)
+
+    if max_age_s is not None:
+        if not _is_finite_number(max_age_s) or float(max_age_s) < 0.0:
+            raise ValueError(f"max_age_s must be finite and non-negative, got {max_age_s!r}")
+
+    if (
+        expected_continuity_segment_id is not None
+        and timestamps.continuity_segment_id is not None
+        and timestamps.continuity_segment_id != expected_continuity_segment_id
+    ):
+        return False, QualityStatus.INVALID, "continuity_segment_mismatch"
+
+    if (
+        timestamps.clock_domain is not None
+        and observation_clock_domain == "source_time_s"
+        and timestamps.clock_domain == "mono_elapsed_s"
+    ):
+        return False, QualityStatus.INVALID, "incompatible_observation_clock_domain"
+
+    obs_t = select_domain_observation_time(timestamps, clock_domain=observation_clock_domain)
+    if obs_t is None:
+        return False, QualityStatus.MISSING, f"missing_{observation_clock_domain}"
+
+    if obs_t > target_t:
+        return False, QualityStatus.INVALID, "future_observation_timestamp"
+
+    if max_age_s is not None and (target_t - obs_t) > float(max_age_s):
+        return False, QualityStatus.STALE, "observation_exceeds_freshness_horizon"
+
+    if decision_time_s is not None:
+        if not _is_finite_number(decision_time_s):
+            return False, QualityStatus.INVALID, "non_finite_decision_time_s"
+        avail_t = timestamps.available_time_s
+        if avail_t is not None:
+            if not _is_finite_number(avail_t):
+                return False, QualityStatus.INVALID, "non_finite_available_time_s"
+            eff_avail_domain = availability_clock_domain or timestamps.availability_clock_domain
+            # Only compare availability against decision_time_s when availability is in the same domain
+            # (or no separate incompatible host availability domain is declared for a source-time target).
+            if observation_clock_domain == "source_time_s" and eff_avail_domain == "mono_elapsed_s":
+                return False, QualityStatus.INVALID, "cross_domain_availability_comparison_blocked"
+            if eff_avail_domain is not None and eff_avail_domain != observation_clock_domain:
+                if availability_clock_domain is None or eff_avail_domain != availability_clock_domain:
+                    return False, QualityStatus.INVALID, "availability_clock_domain_mismatch"
+            if float(avail_t) > float(decision_time_s):
+                return False, QualityStatus.MISSING, "observation_not_yet_available"
+
+    return True, QualityStatus.VALID, "eligible"
 
 @dataclass(frozen=True)
 class CanonicalMeasurement:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import math
 from pathlib import Path
 
 from pistonsense.baselines import ThermalBaselinePoint, evaluate_causal_thermal_baseline
@@ -28,26 +29,41 @@ class SessionAuditBundle:
     markdown_report: str
 
 
-def _source_time_and_avail(m: CanonicalMeasurement) -> tuple[float | None, float | None]:
+def _source_obs_time(m: CanonicalMeasurement) -> float | None:
+    """Return observation time strictly in source_time_s; never fall back to mono_elapsed_s."""
     src_t = m.timestamps.source_time_s
-    if src_t is None:
-        return None, None
-    avail_t = m.timestamps.available_time_s if m.timestamps.available_time_s is not None else src_t
-    return float(src_t), float(avail_t)
+    if src_t is None or isinstance(src_t, bool) or not math.isfinite(float(src_t)):
+        return None
+    return float(src_t)
 
 
-def _latest_available_at_or_before(
+def _is_available_at_source_time(m: CanonicalMeasurement, t_s: float) -> bool:
+    """Check availability at t_s only within a compatible source-time domain (never mono_elapsed_s)."""
+    avail_t = m.timestamps.available_time_s
+    if avail_t is None:
+        return True
+    if isinstance(avail_t, bool) or not math.isfinite(float(avail_t)):
+        return False
+    avail_dom = m.timestamps.availability_clock_domain
+    if avail_dom == "mono_elapsed_s" and m.timestamps.clock_domain != "mono_elapsed_s":
+        return True
+    if avail_dom is not None and avail_dom not in {"source_time_s", "emulated_source_time"}:
+        return True
+    return float(avail_t) <= t_s
+
+
+def _latest_source_observation_at_or_before(
     observations: deque[CanonicalMeasurement],
     t_s: float,
 ) -> CanonicalMeasurement | None:
-    """Return latest observation with source_time_s <= t_s and available_time_s <= t_s without skipping newer rows."""
+    """Return latest available observation with source_time_s <= t_s without skipping newer non-VALID rows."""
     best: CanonicalMeasurement | None = None
     best_t: float | None = None
     for m in observations:
-        obs_t, avail_t = _source_time_and_avail(m)
-        if obs_t is None or avail_t is None:
+        obs_t = _source_obs_time(m)
+        if obs_t is None or obs_t > t_s:
             continue
-        if obs_t > t_s or avail_t > t_s:
+        if not _is_available_at_source_time(m, t_s):
             continue
         if best_t is None or obs_t >= best_t:
             best = m
@@ -63,13 +79,13 @@ def _select_context_observation(
 ) -> CanonicalMeasurement | None:
     current = frame_by_sig.get(signal_id)
     if current is not None:
-        obs_t, avail_t = _source_time_and_avail(current)
-        if obs_t is not None and avail_t is not None and obs_t <= frame_t and avail_t <= frame_t:
+        obs_t = _source_obs_time(current)
+        if obs_t is not None and obs_t <= frame_t and _is_available_at_source_time(current, frame_t):
             return current
     hist_q = history_by_signal.get(signal_id)
     if not hist_q:
         return None
-    return _latest_available_at_or_before(hist_q, frame_t)
+    return _latest_source_observation_at_or_before(hist_q, frame_t)
 
 
 def run_offline_session_audit(
@@ -118,12 +134,14 @@ def run_offline_session_audit(
         for m in frame.measurements:
             if m.signal_id not in frame_by_sig:
                 frame_by_sig[m.signal_id] = m
-            src_t, avail_t = _source_time_and_avail(m)
-            if src_t is not None and avail_t is not None and avail_t <= src_t and frame_src_t is None:
+            src_t = _source_obs_time(m)
+            if src_t is not None and frame_src_t is None:
                 frame_src_t = src_t
 
         if frame_src_t is None and getattr(frame, "source_time_s", None) is not None:
-            frame_src_t = float(frame.source_time_s)
+            raw_ft = frame.source_time_s
+            if not isinstance(raw_ft, bool) and math.isfinite(float(raw_ft)):
+                frame_src_t = float(raw_ft)
 
         frame_ev = getattr(frame, "clock_event", None)
         ev_type = discontinuity_indices.get(frame.frame_index) or (
@@ -143,12 +161,11 @@ def run_offline_session_audit(
         cht_obs = frame_by_sig.get("cht_deg_c")
         cht_is_usable = False
         if cht_obs is not None:
-            c_t, c_avail = _source_time_and_avail(cht_obs)
+            c_t = _source_obs_time(cht_obs)
             cht_is_usable = (
                 c_t is not None
-                and c_avail is not None
                 and abs(c_t - frame_src_t) <= 1e-9
-                and c_avail <= frame_src_t
+                and _is_available_at_source_time(cht_obs, frame_src_t)
             )
 
         oat_obs = _select_context_observation(frame_by_sig, history_by_signal, "oat_deg_c", frame_src_t)
@@ -159,10 +176,14 @@ def run_offline_session_audit(
 
         bounded_prior_cht: list[CanonicalMeasurement] = []
         for c in prior_cht_history:
-            c_t, c_avail = _source_time_and_avail(c)
-            if c_t is None or c_avail is None:
+            c_t = _source_obs_time(c)
+            if c_t is None:
                 continue
-            if c_t < frame_src_t and c_avail <= frame_src_t and (frame_src_t - c_t) <= max_history_horizon_s:
+            if (
+                c_t < frame_src_t
+                and _is_available_at_source_time(c, frame_src_t)
+                and (frame_src_t - c_t) <= max_history_horizon_s
+            ):
                 bounded_prior_cht.append(c)
 
         try:
@@ -189,8 +210,8 @@ def run_offline_session_audit(
             prior_cht_history.append(cht_obs)
 
         for sig_id, meas in frame_by_sig.items():
-            m_t, m_avail = _source_time_and_avail(meas)
-            if m_t is not None and m_avail is not None and m_t <= frame_src_t and m_avail <= frame_src_t:
+            m_t = _source_obs_time(meas)
+            if m_t is not None and m_t <= frame_src_t and _is_available_at_source_time(meas, frame_src_t):
                 q = history_by_signal.setdefault(sig_id, deque(maxlen=max_history_items))
                 q.append(meas)
 
