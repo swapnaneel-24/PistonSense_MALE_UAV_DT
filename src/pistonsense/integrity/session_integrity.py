@@ -88,6 +88,11 @@ class ReplayFrame:
     frame_index: int
     raw_row: dict[str, str]
     measurements: list[CanonicalMeasurement]
+    source_time_s: float | None = None
+    mono_elapsed_s: float | None = None
+    clock_event: ClockEventType = ClockEventType.NORMAL
+    continuity_segment_id: str | None = None
+    timing_quality: QualityStatus = QualityStatus.VALID
 
 
 class MeasurementProvider(Protocol):
@@ -676,7 +681,48 @@ class SessionReplayEngine:
                 meas = adjusted
 
             prev_sim_time = next_sim
-            yield ReplayFrame(frame_index=idx, raw_row=dict(row), measurements=meas)
+            frame_src_t: float | None = None
+            frame_mono_t: float | None = None
+            for m in meas:
+                if frame_src_t is None and m.timestamps.source_time_s is not None and math.isfinite(float(m.timestamps.source_time_s)):
+                    frame_src_t = float(m.timestamps.source_time_s)
+                if frame_mono_t is None and m.timestamps.mono_elapsed_s is not None and math.isfinite(float(m.timestamps.mono_elapsed_s)):
+                    frame_mono_t = float(m.timestamps.mono_elapsed_s)
+
+            if self.replay_mode == "causal":
+                if frame_src_t is None:
+                    ev_known = ClockEventType.MISSING_SOURCE_CLOCK
+                    t_q = QualityStatus.MISSING
+                elif repeat_start_mono is not None and frame_mono_t is not None and (frame_mono_t - repeat_start_mono) >= self.stall_threshold_s:
+                    ev_known = ClockEventType.SUSTAINED_STALL
+                    t_q = QualityStatus.STALE
+                elif prev_sim_time is not None and frame_src_t == prev_sim_time:
+                    ev_known = ClockEventType.SINGLE_REPEAT
+                    t_q = QualityStatus.VALID
+                elif prev_sim_time is not None and frame_src_t < prev_sim_time:
+                    ev_known = ClockEventType.CLOCK_RESET
+                    t_q = QualityStatus.INVALID
+                elif prev_sim_time is not None and (frame_src_t - prev_sim_time) > self.jump_threshold_s:
+                    ev_known = ClockEventType.CLOCK_JUMP
+                    t_q = QualityStatus.INVALID
+                else:
+                    ev_known = ClockEventType.NORMAL
+                    t_q = QualityStatus.VALID
+            else:
+                ev_known = ClockEventType.SUSTAINED_STALL if mark_stale_now else ClockEventType.NORMAL
+                t_q = QualityStatus.STALE if mark_stale_now else QualityStatus.VALID
+
+            seg_id = f"{self.session_id}:seg_{idx}"
+            yield ReplayFrame(
+                frame_index=idx,
+                raw_row=dict(row),
+                measurements=meas,
+                source_time_s=frame_src_t,
+                mono_elapsed_s=frame_mono_t,
+                clock_event=ev_known,
+                continuity_segment_id=seg_id,
+                timing_quality=t_q,
+            )
 
 
 def build_pilot_freeze_fixture_session(target_dir: Path) -> Path:

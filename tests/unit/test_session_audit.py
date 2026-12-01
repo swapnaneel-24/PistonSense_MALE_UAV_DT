@@ -64,7 +64,7 @@ def test_context_selection_respects_availability_and_does_not_skip_invalid() -> 
         )
     )
 
-    picked = _select_context_observation({}, {"oat_deg_c": hist}, "oat_deg_c", 11.0)
+    picked = _select_context_observation({}, set(), {"oat_deg_c": hist}, "oat_deg_c", 11.0)
     assert picked is not None
     assert picked.timestamps.source_time_s == 10.5
     assert picked.quality == QualityStatus.INVALID
