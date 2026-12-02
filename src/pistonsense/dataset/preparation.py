@@ -11,15 +11,27 @@ from pistonsense.contracts import CanonicalMeasurement, QualityStatus
 from pistonsense.integrity import SessionIntegrityReport
 
 
+ALLOWED_OPERATING_REGIMES: frozenset[str] = frozenset(
+    {
+        "stationary",
+        "transient",
+        "steady_state",
+        "unspecified",
+    }
+)
+
+
 @dataclass(frozen=True)
 class SessionCandidate:
-    """Candidate session paired with its integrity report and optional parent/source lineage."""
+    """Candidate session paired with integrity report, lineage, and optional descriptive regime metadata."""
 
     session_id: str
     lineage_id: str
     report: SessionIntegrityReport
     measurements: tuple[CanonicalMeasurement, ...] = ()
     development_only: bool = False
+    regime_label: str | None = None
+    configuration_fingerprint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -62,6 +74,20 @@ def validate_candidate_identities(candidates: Sequence[SessionCandidate]) -> Non
                 f"Conflicting lineage_id values for session '{cand.session_id}': "
                 f"{sorted(session_to_lineages[cand.session_id])}"
             )
+        if cand.regime_label is not None:
+            if not isinstance(cand.regime_label, str) or not cand.regime_label.strip():
+                raise ValueError(f"Candidate '{cand.session_id}' has invalid regime_label: {cand.regime_label!r}")
+            norm_regime = cand.regime_label.strip().lower()
+            if norm_regime not in ALLOWED_OPERATING_REGIMES:
+                raise ValueError(
+                    f"Candidate '{cand.session_id}' has unsupported regime_label '{cand.regime_label}'; "
+                    f"expected one of {sorted(ALLOWED_OPERATING_REGIMES)}"
+                )
+        if cand.configuration_fingerprint is not None:
+            if not isinstance(cand.configuration_fingerprint, str) or not cand.configuration_fingerprint.strip():
+                raise ValueError(
+                    f"Candidate '{cand.session_id}' has invalid configuration_fingerprint: {cand.configuration_fingerprint!r}"
+                )
         for m in cand.measurements:
             if m.session_id != cand.session_id:
                 raise ValueError(
@@ -82,6 +108,7 @@ def select_eligible_sessions(
     *,
     task: str,
     allow_synthetic_fixtures: bool = False,
+    allowed_regimes: Sequence[str] | None = None,
 ) -> tuple[list[SessionCandidate], list[tuple[str, list[str]]]]:
     """Filter candidate sessions for a target task without mutating or zero-filling data.
 
@@ -109,6 +136,12 @@ def select_eligible_sessions(
 
         if _is_development_fixture(cand) and not allow_synthetic_fixtures:
             reasons.append("development_fixture_excluded_from_dataset")
+
+        if allowed_regimes is not None:
+            allowed_set = {r.strip().lower() for r in allowed_regimes if isinstance(r, str) and r.strip()}
+            cand_regime = (cand.regime_label or "unspecified").strip().lower()
+            if cand_regime not in allowed_set:
+                reasons.append(f"regime_not_permitted:{cand_regime}")
 
         if reasons:
             rejected.append((cand.session_id, reasons))

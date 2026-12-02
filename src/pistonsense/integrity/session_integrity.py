@@ -227,8 +227,16 @@ def assess_session_integrity(
     source_id = str(raw_source_id).strip() if raw_source_id else DEFAULT_SOURCE_ID
     cfg_raw = manifest.get("configuration_id")
     configuration_id = str(cfg_raw).strip() if cfg_raw else None
-    observational_only = bool(manifest.get("observational_only", True))
-    physical_engine_validated = bool(manifest.get("physical_engine_validated", False))
+    raw_obs_only = manifest.get("observational_only", True)
+    raw_phys_val = manifest.get("physical_engine_validated", False)
+    if not isinstance(raw_obs_only, bool) or raw_obs_only is not True:
+        raise ValueError(f"Manifest scope violation in '{session_id}': observational_only must be True, got {raw_obs_only!r}")
+    if not isinstance(raw_phys_val, bool) or raw_phys_val is not False:
+        raise ValueError(
+            f"Manifest scope violation in '{session_id}': physical_engine_validated must be False, got {raw_phys_val!r}"
+        )
+    observational_only = True
+    physical_engine_validated = False
 
     prov_enum = resolve_manifest_provenance(provenance_category)
 

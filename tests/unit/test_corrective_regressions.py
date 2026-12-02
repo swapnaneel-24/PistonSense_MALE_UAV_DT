@@ -157,3 +157,271 @@ def test_reporting_roundtrip_and_contradictory_scope_rejected(tmp_path: Path, ca
         rpm_obs=CanonicalMeasurement("engine_rpm", 2300.0, "rpm", ProvenanceCategory.EMULATED, QualityStatus.VALID, TimestampBundle(source_time_s=1010.0), "emu", "rt_sess"),
     )
     assert pt.residual_quality == QualityStatus.VALID
+
+def test_xp12_channel_specs_canonical_units_and_conversions() -> None:
+    import math
+    from pistonsense.adapters.xp12_raw_adapter import CHANNEL_SPECS, map_telemetry_row_to_measurements
+    from pistonsense.contracts import ProvenanceCategory, QualityStatus
+    from pistonsense.contracts.measurement import CANONICAL_UNITS_BY_SIGNAL
+
+    for alias, (sig_id, unit, _) in CHANNEL_SPECS.items():
+        assert sig_id in CANONICAL_UNITS_BY_SIGNAL, f"{alias} -> {sig_id} missing from CANONICAL_UNITS_BY_SIGNAL"
+        assert CANONICAL_UNITS_BY_SIGNAL[sig_id] == unit, f"Unit mismatch for {sig_id}"
+
+    row = {
+        "sample_idx": "0",
+        "mono_elapsed_s": "1.0",
+        "sim_time_raw": "10.0",
+        "map_inhg__val": "29.92126",
+        "map_inhg__status": "OK",
+        "oil_press_psi__val": "50.0",
+        "oil_press_psi__status": "OK",
+        "ias_kts_pilot__val": "100.0",
+        "ias_kts_pilot__status": "OK",
+        "baro_pa__val": "101325.0",
+        "baro_pa__status": "OK",
+        "fuel_flow_kg_sec__val": "0.005",
+        "fuel_flow_kg_sec__status": "OK",
+    }
+    meas_list, next_t = map_telemetry_row_to_measurements(
+        row,
+        session_id="unit_check_s1",
+        provenance=ProvenanceCategory.NATIVE,
+    )
+    assert next_t == 10.0
+    by_sig = {m.signal_id: m for m in meas_list}
+    assert by_sig["manifold_pressure_kpa"].quality == QualityStatus.VALID
+    assert math.isclose(by_sig["manifold_pressure_kpa"].value, 29.92126 * 3.3863886666667, rel_tol=1e-9)
+    assert math.isclose(by_sig["oil_pressure_kpa"].value, 50.0 * 6.894757293168361, rel_tol=1e-9)
+    assert math.isclose(by_sig["indicated_airspeed_m_s"].value, 100.0 * 0.5144444444444445, rel_tol=1e-9)
+    assert math.isclose(by_sig["atmospheric_pressure_kpa"].value, 101.325, rel_tol=1e-9)
+    assert math.isclose(by_sig["fuel_flow_kg_s"].value, 0.005, rel_tol=1e-9)
+
+def test_slice3_manifest_configuration_id_and_scope_validation(tmp_path: Path) -> None:
+    sdir = _build_continuous_8frame_session(tmp_path, name="s3_cfg_sess")
+    report = assess_session_integrity(sdir)
+    assert report.configuration_id == "xp12_rotax914f_surrogate_v1"
+    assert report.observational_only is True
+    assert report.physical_engine_validated is False
+
+    bad_dir = tmp_path / "s3_bad_scope"
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    csv_src = sdir / "raw_telemetry.csv"
+    csv_dst = bad_dir / "raw_telemetry.csv"
+    csv_dst.write_bytes(csv_src.read_bytes())
+    sha = hashlib.sha256(csv_dst.read_bytes()).hexdigest()
+    bad_manifest = {
+        "session_id": "s3_bad_scope",
+        "source_id": "xp12_continuous_test",
+        "provenance_category": "SIMULATED_NATIVE_XPLANE12",
+        "configuration_id": "xp12_rotax914f_surrogate_v1",
+        "observational_only": True,
+        "physical_engine_validated": True,
+        "artifacts": {"raw_telemetry_csv": {"path": "raw_telemetry.csv", "sha256": sha}},
+    }
+    (bad_dir / "manifest.json").write_text(json.dumps(bad_manifest, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="physical_engine_validated"):
+        assess_session_integrity(bad_dir)
+
+def test_slice4_regime_metadata_and_dataset_admission(tmp_path: Path) -> None:
+    from pistonsense.dataset.preparation import SessionCandidate, select_eligible_sessions
+
+    sdir = _build_continuous_8frame_session(tmp_path, name="s4_regime_sess")
+    report = assess_session_integrity(sdir)
+
+    cand_steady = SessionCandidate(
+        session_id="s4_regime_sess",
+        lineage_id="lineage_xp12_a",
+        report=report,
+        regime_label="steady_state",
+        configuration_fingerprint="cfg_fp_001",
+    )
+    cand_stationary = SessionCandidate(
+        session_id="s4_regime_sess",
+        lineage_id="lineage_xp12_a",
+        report=report,
+        regime_label="stationary",
+    )
+
+    elig, rej = select_eligible_sessions(
+        [cand_steady, cand_stationary],
+        task="replay_testing",
+        allowed_regimes=["steady_state"],
+    )
+    assert [c.regime_label for c in elig] == ["steady_state"]
+    assert len(rej) == 1
+    assert rej[0][0] == "s4_regime_sess"
+    assert "regime_not_permitted:stationary" in rej[0][1]
+
+def test_slice5_context_gating_preserves_transient_advisory_and_separates_applicability() -> None:
+    from pistonsense.baselines import ThermalBaselinePoint
+    from pistonsense.contracts import QualityStatus
+    from pistonsense.edge import (
+        EdgeAdvisoryConfig,
+        EdgeAdvisoryEvidence,
+        EdgeAssessmentApplicability,
+        EdgeDataQuality,
+        EdgeHealthState,
+        evaluate_edge_health_window,
+    )
+
+    pts = [
+        ThermalBaselinePoint(1.0, 100.0, 145.0, 45.0, QualityStatus.VALID, QualityStatus.VALID, QualityStatus.VALID, QualityStatus.VALID, "transient_step"),
+        ThermalBaselinePoint(2.0, 100.0, 148.0, 48.0, QualityStatus.VALID, QualityStatus.VALID, QualityStatus.VALID, QualityStatus.VALID, "transient_step"),
+        ThermalBaselinePoint(3.0, 100.0, 150.0, 50.0, QualityStatus.VALID, QualityStatus.VALID, QualityStatus.VALID, QualityStatus.VALID, "transient_step"),
+    ]
+    cfg = EdgeAdvisoryConfig(thermal_residual_warn_deg_c=25.0, consecutive_thermal_exceedances=3)
+
+    trans_summary = evaluate_edge_health_window(
+        session_id="s5_ctx",
+        thermal_points=pts,
+        config=cfg,
+        operating_context="transient",
+    )
+    assert trans_summary.data_quality == EdgeDataQuality.NOMINAL
+    assert trans_summary.advisory_evidence == EdgeAdvisoryEvidence.ELEVATED
+    assert trans_summary.assessment_applicability == EdgeAssessmentApplicability.LIMITED_EXPERIMENTAL
+    assert trans_summary.state == EdgeHealthState.ADVISORY_ELEVATED
+    assert trans_summary.max_abs_residual_deg_c == 50.0
+
+    missing_ctx_summary = evaluate_edge_health_window(
+        session_id="s5_ctx",
+        thermal_points=pts,
+        config=cfg,
+        operating_context="missing_context",
+    )
+    assert missing_ctx_summary.data_quality == EdgeDataQuality.NOMINAL
+    assert missing_ctx_summary.advisory_evidence == EdgeAdvisoryEvidence.ELEVATED
+    assert missing_ctx_summary.assessment_applicability == EdgeAssessmentApplicability.INSUFFICIENT
+    assert "missing_operating_context" in missing_ctx_summary.reasons
+
+def test_slice7_source_independent_thermal_baseline_and_segment_isolation() -> None:
+    from pistonsense.baselines import evaluate_causal_thermal_baseline
+    from pistonsense.contracts import CanonicalMeasurement, ProvenanceCategory, QualityStatus, TimestampBundle
+
+    def _mk_obs(sig: str, val: float, unit: str, t: float, src_id: str, prov: ProvenanceCategory, seg: str = "seg_0") -> CanonicalMeasurement:
+        return CanonicalMeasurement(
+            signal_id=sig,
+            value=val,
+            unit=unit,
+            provenance=prov,
+            quality=QualityStatus.VALID,
+            timestamps=TimestampBundle(source_time_s=t, continuity_segment_id=seg),
+            source_id=src_id,
+            session_id="s7_thermal_sess",
+        )
+
+    prior_a = [_mk_obs("cht_deg_c", 130.0, "deg_C", 9.0, "src_alpha", ProvenanceCategory.NATIVE, "seg_0")]
+    prior_b = [_mk_obs("cht_deg_c", 130.0, "deg_C", 9.0, "src_beta", ProvenanceCategory.EMULATED, "seg_0")]
+
+    pt_a = evaluate_causal_thermal_baseline(
+        time_s=10.0,
+        cht_obs=_mk_obs("cht_deg_c", 142.0, "deg_C", 10.0, "src_alpha", ProvenanceCategory.NATIVE, "seg_0"),
+        oat_obs=_mk_obs("oat_deg_c", 15.0, "deg_C", 10.0, "src_alpha", ProvenanceCategory.NATIVE, "seg_0"),
+        map_kpa_obs=_mk_obs("manifold_pressure_kpa", 95.0, "kPa", 10.0, "src_alpha", ProvenanceCategory.NATIVE, "seg_0"),
+        rpm_obs=_mk_obs("engine_rpm", 2200.0, "rpm", 10.0, "src_alpha", ProvenanceCategory.NATIVE, "seg_0"),
+        prior_cht_obs=prior_a,
+        continuity_segment_id="seg_0",
+    )
+    pt_b = evaluate_causal_thermal_baseline(
+        time_s=10.0,
+        cht_obs=_mk_obs("cht_deg_c", 142.0, "deg_C", 10.0, "src_beta", ProvenanceCategory.EMULATED, "seg_0"),
+        oat_obs=_mk_obs("oat_deg_c", 15.0, "deg_C", 10.0, "src_beta", ProvenanceCategory.EMULATED, "seg_0"),
+        map_kpa_obs=_mk_obs("manifold_pressure_kpa", 95.0, "kPa", 10.0, "src_beta", ProvenanceCategory.EMULATED, "seg_0"),
+        rpm_obs=_mk_obs("engine_rpm", 2200.0, "rpm", 10.0, "src_beta", ProvenanceCategory.EMULATED, "seg_0"),
+        prior_cht_obs=prior_b,
+        continuity_segment_id="seg_0",
+    )
+    assert pt_a.expected_cht_deg_c == pt_b.expected_cht_deg_c
+    assert pt_a.residual_deg_c == pt_b.residual_deg_c
+    assert pt_a.prediction_quality == QualityStatus.VALID
+
+    cross_seg_prior = [_mk_obs("cht_deg_c", 130.0, "deg_C", 9.0, "src_alpha", ProvenanceCategory.NATIVE, "seg_1")]
+    with pytest.raises(ValueError, match="continuity segment"):
+        evaluate_causal_thermal_baseline(
+            time_s=10.0,
+            cht_obs=_mk_obs("cht_deg_c", 142.0, "deg_C", 10.0, "src_alpha", ProvenanceCategory.NATIVE, "seg_0"),
+            oat_obs=_mk_obs("oat_deg_c", 15.0, "deg_C", 10.0, "src_alpha", ProvenanceCategory.NATIVE, "seg_0"),
+            map_kpa_obs=_mk_obs("manifold_pressure_kpa", 95.0, "kPa", 10.0, "src_alpha", ProvenanceCategory.NATIVE, "seg_0"),
+            rpm_obs=_mk_obs("engine_rpm", 2200.0, "rpm", 10.0, "src_alpha", ProvenanceCategory.NATIVE, "seg_0"),
+            prior_cht_obs=cross_seg_prior,
+            continuity_segment_id="seg_0",
+        )
+
+def test_slice8_mechanical_dsp_numerical_and_gearbox_order_ratios() -> None:
+    import math
+    from pistonsense.baselines import compute_crest_factor, compute_rms, gearbox_order_ratios
+    from pistonsense.contracts import ShaftReference
+
+    assert compute_rms([]) is None
+    assert compute_rms([1.0, float("nan")]) is None
+    assert compute_rms([True, 1.0]) is None
+    assert compute_rms([0.0, 0.0, 0.0]) == 0.0
+    assert compute_crest_factor([0.0, 0.0, 0.0], eps=1e-12) is None
+
+    large_samples = [1e200, -1e200]
+    rms_large = compute_rms(large_samples)
+    assert rms_large is not None and math.isfinite(rms_large)
+    assert math.isclose(rms_large, 1e200, rel_tol=1e-12)
+    cf_large = compute_crest_factor(large_samples, eps=1e-12)
+    assert cf_large is not None and math.isclose(cf_large, 1.0, rel_tol=1e-12)
+
+    with pytest.raises(ValueError, match="eps"):
+        compute_crest_factor([1.0, 2.0], eps=0.0)
+
+    assert gearbox_order_ratios(
+        gear_ratio_crank_to_prop=2.43,
+        blade_count=2,
+        input_shaft_reference=ShaftReference.UNSPECIFIED,
+    ) is None
+
+    ratios = gearbox_order_ratios(
+        gear_ratio_crank_to_prop=2.43,
+        blade_count=2,
+        input_shaft_reference=ShaftReference.CRANKSHAFT,
+    )
+    assert ratios is not None
+    assert math.isclose(ratios["prop_shaft_order_wrt_crank"], 1.0 / 2.43, rel_tol=1e-12)
+    assert math.isclose(ratios["blade_passing_order_wrt_crank"], 2.0 / 2.43, rel_tol=1e-12)
+
+def test_slice9_gcs_digest_preserves_observational_boundary_and_rollup() -> None:
+    from pistonsense.edge import (
+        EdgeAdvisoryEvidence,
+        EdgeAssessmentApplicability,
+        EdgeDataQuality,
+        EdgeHealthState,
+        EdgeHealthSummary,
+        EdgeMechanicalStatus,
+    )
+    from pistonsense.gcs import build_gcs_session_digest, render_gcs_digest_markdown
+
+    sdir = _build_continuous_8frame_session(Path(pytest.importorskip("tempfile").mkdtemp()), name="s9_gcs_sess")
+    report = assess_session_integrity(sdir)
+    summary = EdgeHealthSummary(
+        session_id=report.session_id,
+        state=EdgeHealthState.NOMINAL,
+        data_quality=EdgeDataQuality.NOMINAL,
+        advisory_evidence=EdgeAdvisoryEvidence.NONE,
+        assessment_applicability=EdgeAssessmentApplicability.LIMITED_EXPERIMENTAL,
+        mechanical_status=EdgeMechanicalStatus.NOT_PROVIDED,
+        observational_only=True,
+        physical_engine_validated=False,
+        valid_residual_count=4,
+        non_valid_residual_count=0,
+        max_abs_residual_deg_c=3.2,
+        consecutive_residual_exceedances=0,
+        rms_value=None,
+        crest_factor_value=None,
+        reasons=("within_advisory_thresholds_uncalibrated",),
+    )
+    digest = build_gcs_session_digest(report=report, edge_summaries=[summary])
+    assert digest.session_id == report.session_id
+    assert digest.configuration_id == report.configuration_id
+    assert digest.observational_only is True
+    assert digest.physical_engine_validated is False
+    assert digest.total_valid_residuals == 4
+    assert digest.peak_abs_residual_deg_c == 3.2
+
+    md = render_gcs_digest_markdown(digest)
+    assert digest.session_id in md
+    assert "False" in md

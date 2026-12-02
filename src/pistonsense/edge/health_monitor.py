@@ -116,16 +116,29 @@ class EdgeHealthSummary:
     reasons: tuple[str, ...]
 
 
+_VALID_OPERATING_CONTEXTS = frozenset(
+    {"stationary", "transient", "steady_state", "unspecified", "missing_context"}
+)
+
+
 def evaluate_edge_health_window(
     *,
     session_id: str,
     thermal_points: Sequence[ThermalBaselinePoint],
     waveform_samples: Sequence[float] = (),
     config: EdgeAdvisoryConfig = EdgeAdvisoryConfig(),
+    operating_context: str | None = None,
 ) -> EdgeHealthSummary:
     """Evaluate a window of thermal baseline points and optional waveform samples causally."""
     if not isinstance(session_id, str) or not session_id.strip():
         raise ValueError("session_id must be a non-empty string")
+    norm_ctx: str | None = None
+    if operating_context is not None:
+        if not isinstance(operating_context, str) or not operating_context.strip():
+            raise ValueError(f"operating_context must be non-empty when provided, got {operating_context!r}")
+        norm_ctx = operating_context.strip().lower()
+        if norm_ctx not in _VALID_OPERATING_CONTEXTS:
+            raise ValueError(f"Unsupported operating_context {operating_context!r}")
 
     valid_residuals: list[float] = []
     non_valid_count = 0
@@ -244,7 +257,13 @@ def evaluate_edge_health_window(
         applicability = EdgeAssessmentApplicability.INSUFFICIENT
     else:
         data_q = EdgeDataQuality.NOMINAL
-        applicability = EdgeAssessmentApplicability.LIMITED_EXPERIMENTAL
+        if norm_ctx == "missing_context":
+            applicability = EdgeAssessmentApplicability.INSUFFICIENT
+            reasons.append("missing_operating_context")
+        else:
+            applicability = EdgeAssessmentApplicability.LIMITED_EXPERIMENTAL
+    if norm_ctx is not None:
+        reasons.append(f"context:{norm_ctx}")
 
     if data_q == EdgeDataQuality.DEGRADED:
         state = EdgeHealthState.DEGRADED_QUALITY
