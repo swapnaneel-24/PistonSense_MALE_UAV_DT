@@ -17,3 +17,48 @@ Early X-Plane 12 Web API (`127.0.0.1:8086`) connectivity tests used an unversion
 ## Consequences
 - **Positive:** Configuration propagation is supported across downstream canonical mapping, integrity gating, and replay software, and gearbox/blade order conventions ($G = 2.43$, $B = 2$) are explicitly versioned.
 - **Limitations / Required Verification:** End-to-end configuration traceability and active engine response on an **unpaused** simulator session remain required (`FG-01`) to verify RPM shaft reference (crankshaft vs. propeller) and confirm local static pressure semantics for `sim/weather/aircraft/barometer_current_pas`.
+
+## Status Reconciliation — 2026-12-03
+
+### Evidence and Architectural Boundary
+ADR-001 remains accepted as an experimental simulation reference configuration decision.
+
+The following scope applies to acquisition, canonical measurements, dataset preparation, offline replay, Edge assessment, and GCS reporting:
+- `observational_only=True`
+- `physical_engine_validated=False`
+
+PistonSense is a non-controlling research demonstrator. Simulator measurements, numerical baseline results, residuals, and advisory classifications do not establish physical Rotax 914F validation, airworthiness, maintenance authority, or aircraft control authority.
+
+The acquisition subsystem remains logically separate from the monitoring pipeline. Simulator operation is external to PistonSense.
+
+### Configuration Traceability
+The identifier `xp12_rotax914f_surrogate_v1` refers to the historical owner-reported configuration recorded on 2026-11-30.
+
+Aircraft and engine labels alone do not establish configuration equivalence between sessions.
+
+For subsequent recordings:
+- Record the applicable `configuration_id` when established.
+- Record a `configuration_fingerprint` when available, together with its algorithm and source artifact.
+- Distinguish simulator configuration identity from acquisition software and repository revision identity.
+- Preserve unknown or unresolved configuration associations explicitly.
+- Document later configuration changes separately rather than overwriting the historical v1 record.
+
+Configuration fingerprints support traceability; they do not establish physical fidelity.
+
+### Historical Acquisition Evidence
+The owner subsequently reported active-engine telemetry in session `xp12_20261201T152852Z`, acquired using an external portable acquisition workflow.
+
+This advances the acquisition evidence beyond the earlier paused and near-zero-RPM diagnostic captures. However, the reported manifest contains a null `configuration_id`, and the exact simulator configuration association remains unresolved.
+
+The original recording, manifest, and associated historical evidence remain immutable. No retrospective assignment to `xp12_rotax914f_surrogate_v1` is implied.
+
+### Current Consequences
+- Canonical measurement contracts remain source-independent.
+- Descriptive operating regimes do not constitute fault-reference labels.
+- Legitimate stationary and transient observations remain useful research evidence.
+- Experimental advisory results remain distinct from diagnosed physical faults.
+- Technical dataset eligibility remains distinct from scientific admission.
+
+`FG-01` remains open pending measurement-semantics verification, configuration reconciliation, and sufficient independent experimental evidence.
+
+This reconciliation changes documentation only. It introduces no new runtime validation or data-rejection requirement.

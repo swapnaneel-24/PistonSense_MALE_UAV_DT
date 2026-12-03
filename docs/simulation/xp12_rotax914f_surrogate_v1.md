@@ -32,3 +32,101 @@ In accordance with `PistonSense_MASTER_FRAMEWORK_v1.1.md` (`INV-04`, `INV-10`, `
 - **Mechanical Ear (Domain B/C):** With reduction ratio G = 2.43 (crankshaft/propeller) and B = 2 blades, nominal propeller shaft order is 1 / 2.43 ~ 0.4115x crankshaft order and blade-passing order is 2 / 2.43 ~ 0.8230x crankshaft order. Mechanical calculations must verify whether `engine_speed_rpm` reports crankshaft or propeller speed before computing order frequencies.
 - **Thermal Twin (Domain B/C):** Manifold-to-ambient pressure ratio may be studied as a contextual feature once local static atmospheric pressure semantics are confirmed, without labeling it a validated compressor pressure ratio.
 - **Diagnostic Session Record (`xp12_20261130T064218Z`):** Initial connectivity capture matched all 13 candidate DataRefs (91 rows, valid SHA-256 checksums), but simulator pause (P) held `sim_time_total_sec` at 28.093609 s, causing `assess_session_integrity` to flag a sustained clock stall and reject training eligibility as designed.
+
+## 4. Configuration History and Evidence Boundary
+Documentation reconciliation: 2026-12-03
+
+The settings in Section 2 describe the owner-reported reference configuration documented on 2026-11-30.
+
+Reference labels:
+- Aircraft: `MQ-1_Predator_AvengerMod_v2`
+- Engine configuration note: `Rotax_914F_115hp`
+- Nominal PSRU convention: crankshaft speed / propeller speed = `2.43`
+- Historical configuration ID: `xp12_rotax914f_surrogate_v1`
+
+The labels describe a simulator surrogate, not a physically validated engine or aircraft.
+
+All associated research evidence remains:
+- `observational_only=True`
+- `physical_engine_validated=False`
+
+Subsequent simulator configuration changes must be distinguished from the historical v1 settings. An unchanged aircraft label does not establish an unchanged configuration.
+
+## 5. Acquisition Interface and Timing Semantics
+The external acquisition workflow uses the X-Plane 12 Web API, with API v3 reported for the December 1 capture.
+
+The actual negotiated API version, resolved DataRef paths, channel aliases, array indices, and acquisition software identity should be retained as provenance when available.
+
+The recorder operates as an observational polling client. Polling cadence is not equivalent to the simulator physics-update frequency or a hardware sensor sampling frequency.
+
+Preserve the distinction between:
+- **Source time:** Simulator-domain observation timestamp
+- **Host monotonic time:** Recorder-domain elapsed time
+- **Receive UTC:** Wall-clock provenance
+- **Availability time:** Time at which an observation becomes available for downstream use
+- **Requested polling interval:** Configured acquisition scheduling interval
+- **Effective sample cadence:** Cadence measured from the actual recording
+
+Sequentially retrieved channels are not necessarily simultaneous observations. A row-level timestamp does not independently establish channel-level acquisition simultaneity.
+
+Pause, reset, repeated timestamps, delayed responses, and missing observations should retain their original quality and timing evidence.
+
+Do not manufacture higher-rate observations by interpolating low-rate macro telemetry and describing it as native waveform acquisition.
+
+## 6. Canonical Measurement Semantics
+The current adapter distinguishes raw aliases from canonical signal identifiers and units.
+
+| Measurement | Canonical representation | Verification consideration |
+| :--- | :--- | :--- |
+| Engine speed | `rpm` | Confirm crankshaft or propeller reference |
+| Angular velocity | `rad/s` | Confirm shaft reference |
+| Manifold pressure | `kPa` | Confirm absolute-pressure semantics |
+| Atmospheric pressure | `kPa` | Confirm local static pressure rather than sea-level reference |
+| OAT | `deg_C` | Confirm native DataRef semantics |
+| CHT | `deg_C` | Verify native temperature units |
+| EGT | `deg_C` | Verify native temperature units |
+| Oil temperature | `deg_C` | Verify native temperature units |
+| Oil pressure | `kPa` | Confirm source units |
+| Fuel flow | `kg/s` | Confirm source units and engine index |
+| IAS | `m/s` | Distinguish from TAS |
+| TAS | `m/s` | Distinguish from IAS |
+
+The current temperature aliases are numerically passed through by the adapter. A canonical unit label is not independent evidence that the original DataRef uses that unit.
+
+The historical December 1 temperature observations require channel-specific unit verification. Do not apply blanket temperature conversions or overwrite historical raw values.
+
+Altitude and additional environmental measurements may be documented when available, including their reference and units. Their presence in a recording must not be assumed to imply existing canonical adapter support.
+
+## 7. Configuration Identity and Fingerprint
+Recommended provenance fields:
+- `configuration_id`
+- `configuration_fingerprint`
+- Fingerprint algorithm
+- Fingerprinted artifact identity
+- Simulator version
+- Negotiated Web API version
+- Acquisition package version
+- Acquisition script or wrapper identity
+- Repository revision, when applicable
+- Session ID and lineage ID
+
+A SHA-256 fingerprint of an available configuration artifact can support identity verification. Record exactly which artifact was hashed.
+
+The configuration ID is a logical version identifier. The fingerprint identifies the contents of a particular artifact. Neither substitutes for the other.
+
+Missing metadata should remain explicitly unresolved. Preserve otherwise useful recordings and distinguish configuration-dependent scientific limitations from general recording integrity.
+
+## 8. Historical December 1 Capture
+Session `xp12_20261201T152852Z` is an owner-reported active-engine, ground-static transient reference obtained through the external portable acquisition workflow.
+
+The reported recording contains 143 rows at approximately 3.56 Hz.
+
+Its reported audit indicates an experimental elevated thermal residual, not a confirmed engine fault.
+
+The reported manifest configuration ID is null. Association with the historical v1 configuration must therefore not be assumed.
+
+No mechanical waveform evidence was provided by this macro-telemetry recording.
+
+Preserve the original session and manifest unchanged. Additional provenance observations belong in separate documentation.
+
+See the provenance log and session capture notes template.
