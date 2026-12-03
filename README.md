@@ -18,6 +18,17 @@ PistonSense is an observational, physics-informed aero-piston-engine health-moni
 - `docs/decisions/` — Architectural Decision Records (`ADR-001`)
 - `tests/unit/` — Automated regression suite (`pytest`) verified across Windows and WSL2
 
+## Current implementation checkpoint (2026-12-03)
+
+Source reviewed at `54672da8e450ebe81c556a68f0de47cf50d53c2a`. The measurement contract is v0.2.1-draft. Offline audit, experimental thermal and mechanical baseline helpers, Edge advisory summaries and GCS digest reporting are implemented; live deployment and scientific validation are not established.
+
+- `src/pistonsense/baselines/` — source-independent experimental thermal prediction and numerical RMS, crest factor and shaft-order helpers.
+- `src/pistonsense/edge/`, `gcs/`, `pipeline/` — independent quality/advisory/applicability dimensions, structured digest and read-only offline audit.
+- `python -m pistonsense.pipeline.cli --help` — CLI entry point; package uses lazy CLI import. Warning-free execution remains a runtime verification item.
+- See [provenance log](docs/provenance_log.md) for owner-reported acquisition evidence and outstanding verification. The [v4.0 proposal](docs/Digital_Twin_Aero_Piston_Engine_MALE_UAV.md) is historical, not an implementation inventory.
+
+All outputs remain observational_only=True and physical_engine_validated=False. Technical eligibility does not establish scientific admission. Preserve legitimate stationary and transient records; use descriptive context rather than fault labels. Write audit outputs outside every input session directory.
+
 ## Running Tests
 ```bash
 pytest -v
