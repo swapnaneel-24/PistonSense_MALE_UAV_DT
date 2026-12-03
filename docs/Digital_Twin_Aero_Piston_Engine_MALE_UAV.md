@@ -1,5 +1,7 @@
 # **PROJECT PIPELINE FRAMEWORK: EDGE-TO-CLOUD DIGITAL TWIN FOR MALE UAV AERO PISTON ENGINES**&nbsp;&nbsp;
 
+> **Historical proposal — status note (2026-12-03):** This v4.0 document is retained for decision history, not as a current implementation or validation claim. Its proposed DSP, learned models, communications, prognostics and deployment capabilities are not established by the current offline prototype. The approved master framework v1.1 and subsequent ADRs govern current scope. All simulator and emulated evidence is observational_only=True, physical_engine_validated=False, with no control authority. See [current provenance](provenance_log.md) and [README](../README.md). Historical citation placeholders and technical assumptions require independent verification.
+
 **SIH Problem Statement ID**: 26054&nbsp;
 
 **Version**: 4.0 (Distributed Architecture & Hard-Physics Corrected)&nbsp;
