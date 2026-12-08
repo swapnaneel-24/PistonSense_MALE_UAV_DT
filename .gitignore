@@ -34,3 +34,5 @@ dist_portable/
 
 # L0/L1 generated run outputs
 outputs/
+docs/chatgpt_project/*.pdf
+docs/chatgpt_project/**/*.pdf
