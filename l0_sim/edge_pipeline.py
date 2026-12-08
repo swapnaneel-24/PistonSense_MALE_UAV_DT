@@ -4,11 +4,12 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
 from l0_sim.cnn_model import CompactCNNConfig, CompactMechanicalCNN, build_sequence_samples
+from l0_sim.waveform_generator import WaveformSynthConfig, synthesize_waveform_block
 from l0_sim.xgb_thermal_model import (
     TemporalThermalRegressor,
     XGBThermalConfig,
@@ -31,7 +32,7 @@ class EdgeFusionResult:
     thermal_predictions_deg_c: list[float]
     thermal_residuals_deg_c: list[float]
     max_abs_thermal_residual_deg_c: float | None
-    fused_advisory_level: str  # NOMINAL | ADVISORY_ELEVATED | DEGRADED_QUALITY | INSUFFICIENT_DATA
+    fused_advisory_level: str
     observational_only: bool
     physical_engine_validated: bool
     control_authority: str
@@ -72,6 +73,24 @@ def run_edge_model_fusion_pipeline(
     else:
         mech_classes = []
         mech_max_conf = None
+
+    # Build a deterministic representative waveform window from test mechanical rows if present
+    test_mech_rows = [r for r in mech_rows if str(r.get("lineage_id", "")) in test_lineages]
+    waveform_samples: tuple[float, ...] = ()
+    if test_mech_rows:
+        sample_rpm = float(test_mech_rows[0].get("rpm") or 2200.0)
+        has_impulsive = any(int(c) >= 2 for c in mech_classes)
+        w_block, _ = synthesize_waveform_block(
+            WaveformSynthConfig(
+                session_id=f"{session_id}_wave",
+                random_seed=cnn_cfg.random_seed,
+                rpm=sample_rpm,
+                sample_rate_hz=1000.0,
+                duration_s=0.1,
+                impulse_amp=4.5 if has_impulsive else 0.0,
+            )
+        )
+        waveform_samples = w_block.samples
 
     # 2. Thermal branch (XGBoost / Ridge temporal regression)
     x_th_tr, y_th_tr, feat_names = build_temporal_thermal_features(
@@ -120,11 +139,12 @@ def run_edge_model_fusion_pipeline(
     edge_summary = evaluate_edge_health_window(
         session_id=session_id,
         thermal_points=thermal_points,
+        waveform_samples=waveform_samples,
         config=edge_cfg,
         operating_context="steady_state",
     )
 
-    # 3. Deterministic evidence fusion (mechanical class >= 2 or elevated thermal summary)
+    # 3. Deterministic evidence fusion
     max_res: float | None = (
         round(float(np.max(np.abs(res_te))), 4) if len(res_te) > 0 and np.all(np.isfinite(res_te)) else None
     )
